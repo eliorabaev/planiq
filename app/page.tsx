@@ -1,14 +1,18 @@
 import type { Metadata } from "next"
+import { connection } from "next/server"
 
-import { MODELS } from "@/lib/models"
+import { getChatModels } from "@/lib/models"
 import { Chat } from "@/components/chat"
 
 export const metadata: Metadata = {
   title: "Chat",
   description:
-    "A chatbot template built using shadcn/ui, shadcn/react and shadcn/typeset, powered by the Vercel AI Gateway.",
+    "A streaming chat app powered by Gemini and the Vercel AI Gateway.",
 }
 
-export default function Page() {
-  return <Chat models={MODELS} />
+export default async function Page() {
+  await connection()
+  return (
+    <Chat models={getChatModels(Boolean(process.env.GEMINI_API_KEY?.trim()))} />
+  )
 }

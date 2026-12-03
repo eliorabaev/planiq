@@ -1,3 +1,4 @@
+import { createGoogle } from "@ai-sdk/google"
 import {
   convertToModelMessages,
   createUIMessageStreamResponse,
@@ -7,14 +8,14 @@ import {
   validateUIMessages,
 } from "ai"
 
-import { DEFAULT_MODEL, isModelAllowed } from "@/lib/models"
+import { GEMINI_MODEL, getChatModels, isModelAllowed } from "@/lib/models"
 import { getTools, type ChatUIMessage } from "@/tools"
 
 export const maxDuration = 30
 
 const MAX_OUTPUT_TOKENS = 8192
 
-// This endpoint is public and spends your AI Gateway credits on every request.
+// This endpoint is public and spends credits with the selected provider.
 // Before exposing it to real traffic, add a rate limit (e.g. Vercel Firewall /
 // WAF or @upstash/ratelimit), authentication, and an AI Gateway spend limit.
 // See the README "Security" section.
@@ -26,13 +27,25 @@ export async function POST(req: Request) {
     return Response.json({ error: "Invalid JSON body." }, { status: 400 })
   }
 
-  const model = (body as { model?: unknown })?.model
-  const modelId = typeof model === "string" ? model : DEFAULT_MODEL
+  const geminiApiKey = process.env.GEMINI_API_KEY?.trim()
+  const requestedModel = (body as { model?: unknown })?.model
+  const modelId =
+    typeof requestedModel === "string"
+      ? requestedModel
+      : getChatModels(Boolean(geminiApiKey))[0].id
 
   if (!isModelAllowed(modelId)) {
     return Response.json(
       { error: `Model ${modelId} is not available.` },
       { status: 400 }
+    )
+  }
+
+  const usesGemini = modelId === GEMINI_MODEL.id
+  if (usesGemini && !geminiApiKey) {
+    return Response.json(
+      { error: "Gemini is not configured." },
+      { status: 503 }
     )
   }
 
@@ -51,7 +64,9 @@ export async function POST(req: Request) {
   }
 
   const result = streamText({
-    model: modelId,
+    model: usesGemini
+      ? createGoogle({ apiKey: geminiApiKey })(modelId)
+      : modelId,
     messages: await convertToModelMessages(messages),
     tools,
     stopWhen: isStepCount(5),

@@ -27,7 +27,13 @@ That's it — no configuration needed. Vercel deployments authenticate to the AI
 pnpm install
 ```
 
-Then give the app a gateway credential, either by pulling an OIDC token from your linked Vercel project:
+To use Gemini, add your Google AI Studio API key to `.env.local` in the project root. Gemini 3.5 Flash-Lite becomes the default chat model when the key is set.
+
+```dotenv
+GEMINI_API_KEY=your_key_here
+```
+
+To use the Claude or GPT options, configure the Vercel AI Gateway. You can pull an OIDC token from your linked Vercel project:
 
 ```bash
 vercel link
@@ -36,9 +42,8 @@ vercel env pull
 
 or by creating an API key in the Vercel dashboard (**AI Gateway → API Keys**) and adding it to `.env.local`:
 
-```bash
-cp .env.example .env.local
-# then set AI_GATEWAY_API_KEY=...
+```dotenv
+AI_GATEWAY_API_KEY=your_gateway_key_here
 ```
 
 Start the dev server:
@@ -51,7 +56,8 @@ pnpm dev
 
 | Env var              | Required       | Description                                                  |
 | -------------------- | -------------- | ------------------------------------------------------------ |
-| `AI_GATEWAY_API_KEY` | Local dev only | AI Gateway API key. Not needed on Vercel deployments (OIDC). |
+| `GEMINI_API_KEY`     | For Gemini | Google AI Studio API key used by the server. |
+| `AI_GATEWAY_API_KEY` | For local Claude or GPT use without OIDC | Vercel AI Gateway API key. |
 
 The model list lives in [lib/models.ts](lib/models.ts) — the first entry is the default model.
 
