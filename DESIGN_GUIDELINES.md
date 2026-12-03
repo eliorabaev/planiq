@@ -121,12 +121,12 @@ Prefer the original transparent PNG or vector asset if the team can provide it. 
 
 ### Supporting graphics
 
-The project already has conceptual transparent-background graphics associated with the presentation. If supplied to the repository, use them selectively:
+The project has conceptual transparent-background graphics associated with the presentation in `public/images/`. Use them selectively:
 
-- `minimal_speech_bubble_with_red_accent.png` — initial client request.
-- `ai_analysis_flow_diagram.png` — AI analysis and clarification.
-- `checklist_document_with_reviewer_icon.png` — structured requirements and human review.
-- `question_marks_to_clear_structure.png` — ambiguity turning into order.
+- `speech-bubbles.webp` — initial client request.
+- `ai-analysis.webp` — AI analysis and clarification.
+- `review-checklist.webp` — structured requirements and human review.
+- `questions-to-requirements.webp` — ambiguity turning into order.
 
 These are optional assets, not required UI controls. Inspect transparency, cropping, readability, and red color consistency before shipping. Prefer a single meaningful motif on the landing screen or in an empty state, not an illustration next to every message. Decorative assets must have empty alternative text; meaningful graphics need concise Hebrew descriptions.
 
