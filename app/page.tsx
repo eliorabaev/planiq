@@ -5,9 +5,8 @@ import { getChatModels } from "@/lib/models"
 import { Chat } from "@/components/chat"
 
 export const metadata: Metadata = {
-  title: "Chat",
-  description:
-    "A streaming chat app powered by Gemini and the Vercel AI Gateway.",
+  title: "PlanIQ | אפיון פרויקטים",
+  description: "כלי לאפיון פרויקטים באמצעות שאלות הבהרה מותאמות.",
 }
 
 export default async function Page() {

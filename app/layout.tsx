@@ -1,12 +1,15 @@
-import { Geist, Geist_Mono } from "next/font/google"
+import { DirectionProvider } from "@base-ui/react/direction-provider"
+import { Geist_Mono, Heebo } from "next/font/google"
 
 import "./globals.css"
 import { SiteHeader } from "@/components/site-header"
-import { ThemeProvider } from "@/components/theme-provider"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { cn } from "@/lib/utils"
 
-const fontSans = Geist({ subsets: ["latin"], variable: "--font-sans" })
+const heebo = Heebo({
+  subsets: ["hebrew", "latin"],
+  variable: "--font-heebo",
+})
 
 const fontMono = Geist_Mono({
   subsets: ["latin"],
@@ -20,24 +23,19 @@ export default function RootLayout({
 }>) {
   return (
     <html
-      lang="en"
-      suppressHydrationWarning
-      className={cn(
-        "antialiased",
-        fontMono.variable,
-        "font-sans",
-        fontSans.variable
-      )}
+      lang="he"
+      dir="rtl"
+      className={cn("antialiased", heebo.variable, fontMono.variable)}
     >
       <body>
-        <ThemeProvider>
+        <DirectionProvider direction="rtl">
           <TooltipProvider>
             <div className="flex h-svh flex-col">
               <SiteHeader />
               {children}
             </div>
           </TooltipProvider>
-        </ThemeProvider>
+        </DirectionProvider>
       </body>
     </html>
   )
