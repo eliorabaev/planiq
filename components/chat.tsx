@@ -6,9 +6,11 @@ import { ArrowDownIcon } from "lucide-react"
 import Image from "next/image"
 
 import { type GatewayModel } from "@/lib/models"
+import { readProjectState } from "@/lib/project-state"
 import { type ChatUIMessage } from "@/tools"
 import { ChatMessage } from "@/components/chat-message"
 import { ProjectEntry } from "@/components/project-entry"
+import { ProjectSummary } from "@/components/project-summary"
 import { PromptForm } from "@/components/prompt-form"
 import { QuestionCard } from "@/components/question-card"
 import { SiteHeader } from "@/components/site-header"
@@ -65,6 +67,7 @@ export function Chat({ models }: { models: GatewayModel[] }) {
     return <ProjectEntry onSubmit={submitMessage} />
   }
 
+  const { fields } = readProjectState(messages)
   const isBusy = status === "submitted" || status === "streaming"
 
   const lastMessage = messages.at(-1)
@@ -100,134 +103,138 @@ export function Chat({ models }: { models: GatewayModel[] }) {
   return (
     <>
       <SiteHeader />
-      <main className="mx-auto flex min-h-0 w-full flex-1 flex-col">
-        <div className="shrink-0 scrollbar-thin scrollbar-gutter-stable overflow-hidden">
-          <div className={`${conversationColumn} pt-4 pb-2`}>
-            <h1 className="flex items-center gap-2 border-b border-divider pb-3 text-lg font-bold">
-              <Image
-                src="/images/clarification-questions.webp"
-                alt=""
-                width={24}
-                height={24}
-                className="shrink-0"
-              />
-              בירור והגדרת דרישות
-            </h1>
+      <main className="mx-auto flex min-h-0 w-full max-w-7xl flex-1 flex-col lg:grid lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)] lg:grid-rows-[minmax(0,1fr)] lg:px-4">
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+          <div className="shrink-0 scrollbar-thin scrollbar-gutter-stable overflow-hidden">
+            <div className={`${conversationColumn} pt-4 pb-2`}>
+              <h1 className="flex items-center gap-2 border-b border-divider pb-3 text-lg font-bold">
+                <Image
+                  src="/images/clarification-questions.webp"
+                  alt=""
+                  width={24}
+                  height={24}
+                  className="shrink-0"
+                />
+                בירור והגדרת דרישות
+              </h1>
+              <ProjectSummary fields={fields} variant="mobile" />
+            </div>
           </div>
-        </div>
-        <MessageScrollerProvider>
-          <MessageScroller className="flex-1">
-            <MessageScrollerViewport>
-              <MessageScrollerContent
-                className={`${conversationColumn} gap-4 py-4`}
-              >
-                <div
-                  role="log"
-                  aria-label="שיחת אפיון הפרויקט"
-                  aria-busy={isBusy}
-                  className="flex min-w-0 flex-col gap-5"
+          <MessageScrollerProvider>
+            <MessageScroller className="flex-1">
+              <MessageScrollerViewport>
+                <MessageScrollerContent
+                  className={`${conversationColumn} gap-4 py-4`}
                 >
-                  {messages.map((message, index) => (
-                    <MessageScrollerItem
-                      key={message.id}
-                      messageId={message.id}
-                      scrollAnchor={message.role === "user"}
-                    >
-                      <ChatMessage
-                        message={message}
-                        isProjectDescription={index === 0}
-                        isStreaming={isBusy && message.id === lastMessage?.id}
-                        isCurrent={
-                          !pendingQuestion && message.id === lastMessage?.id
-                        }
-                        onRetry={
-                          !isBusy &&
-                          !error &&
-                          !pendingQuestion &&
-                          message.id === lastMessage?.id
-                            ? retryResponse
-                            : undefined
-                        }
-                      />
-                    </MessageScrollerItem>
-                  ))}
-                </div>
-                <p
-                  role="status"
-                  className={
-                    isBusy
-                      ? "flex items-center gap-2 text-sm text-muted-foreground"
-                      : "sr-only"
-                  }
-                >
-                  {isBusy && (
-                    <>
-                      <span
-                        aria-hidden="true"
-                        className="flex gap-1 text-brand-red-dark"
+                  <div
+                    role="log"
+                    aria-label="שיחת אפיון הפרויקט"
+                    aria-busy={isBusy}
+                    className="flex min-w-0 flex-col gap-5"
+                  >
+                    {messages.map((message, index) => (
+                      <MessageScrollerItem
+                        key={message.id}
+                        messageId={message.id}
+                        scrollAnchor={message.role === "user"}
                       >
-                        <span className="size-1.5 rounded-full bg-current motion-safe:animate-pulse" />
-                        <span className="size-1.5 rounded-full bg-current motion-safe:animate-pulse motion-safe:[animation-delay:150ms]" />
-                        <span className="size-1.5 rounded-full bg-current motion-safe:animate-pulse motion-safe:[animation-delay:300ms]" />
-                      </span>
-                      מכינים את התגובה…
-                    </>
-                  )}
-                </p>
-                {pendingQuestion && (
-                  <QuestionCard
-                    part={pendingQuestion}
-                    onAnswer={(toolCallId, answer) =>
-                      addToolOutput({
-                        tool: "ask_user",
-                        toolCallId,
-                        output: answer,
-                        options: requestOptions,
-                      })
+                        <ChatMessage
+                          message={message}
+                          isProjectDescription={index === 0}
+                          isStreaming={isBusy && message.id === lastMessage?.id}
+                          isCurrent={
+                            !pendingQuestion && message.id === lastMessage?.id
+                          }
+                          onRetry={
+                            !isBusy &&
+                            !error &&
+                            !pendingQuestion &&
+                            message.id === lastMessage?.id
+                              ? retryResponse
+                              : undefined
+                          }
+                        />
+                      </MessageScrollerItem>
+                    ))}
+                  </div>
+                  <p
+                    role="status"
+                    className={
+                      isBusy
+                        ? "flex items-center gap-2 text-sm text-muted-foreground"
+                        : "sr-only"
                     }
-                  />
-                )}
-              </MessageScrollerContent>
-            </MessageScrollerViewport>
-            <MessageScrollerButton>
-              <ArrowDownIcon aria-hidden="true" />
-              <span className="sr-only">לסוף השיחה</span>
-            </MessageScrollerButton>
-          </MessageScroller>
-        </MessageScrollerProvider>
+                  >
+                    {isBusy && (
+                      <>
+                        <span
+                          aria-hidden="true"
+                          className="flex gap-1 text-brand-red-dark"
+                        >
+                          <span className="size-1.5 rounded-full bg-current motion-safe:animate-pulse" />
+                          <span className="size-1.5 rounded-full bg-current motion-safe:animate-pulse motion-safe:[animation-delay:150ms]" />
+                          <span className="size-1.5 rounded-full bg-current motion-safe:animate-pulse motion-safe:[animation-delay:300ms]" />
+                        </span>
+                        מכינים את התגובה…
+                      </>
+                    )}
+                  </p>
+                  {pendingQuestion && (
+                    <QuestionCard
+                      part={pendingQuestion}
+                      onAnswer={(toolCallId, answer) =>
+                        addToolOutput({
+                          tool: "ask_user",
+                          toolCallId,
+                          output: answer,
+                          options: requestOptions,
+                        })
+                      }
+                    />
+                  )}
+                </MessageScrollerContent>
+              </MessageScrollerViewport>
+              <MessageScrollerButton>
+                <ArrowDownIcon aria-hidden="true" />
+                <span className="sr-only">לסוף השיחה</span>
+              </MessageScrollerButton>
+            </MessageScroller>
+          </MessageScrollerProvider>
 
-        <div className="shrink-0 scrollbar-thin scrollbar-gutter-stable overflow-hidden">
-          <div className={`${conversationColumn} space-y-2 pt-1 pb-4`}>
-            {error && (
-              <div className="flex flex-wrap items-center gap-2">
-                <Alert
-                  variant="destructive"
-                  className="w-auto flex-1 rounded-lg text-start"
-                >
-                  <AlertTitle>לא הצלחנו לקבל תשובה.</AlertTitle>
-                  <AlertDescription>
-                    התשובות שלכם עדיין מופיעות בשיחה.
-                  </AlertDescription>
-                </Alert>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="lg"
-                  onClick={retryResponse}
-                >
-                  ניסיון חוזר
-                </Button>
+          <div className="shrink-0 scrollbar-thin scrollbar-gutter-stable overflow-hidden">
+            <div className={`${conversationColumn} space-y-2 pt-1 pb-4`}>
+              {error && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <Alert
+                    variant="destructive"
+                    className="w-auto flex-1 rounded-lg text-start"
+                  >
+                    <AlertTitle>לא הצלחנו לקבל תשובה.</AlertTitle>
+                    <AlertDescription>
+                      התשובות שלכם עדיין מופיעות בשיחה.
+                    </AlertDescription>
+                  </Alert>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="lg"
+                    onClick={retryResponse}
+                  >
+                    ניסיון חוזר
+                  </Button>
+                </div>
+              )}
+              <div hidden={Boolean(pendingQuestion)}>
+                <PromptForm
+                  isBusy={isBusy}
+                  onSubmit={submitMessage}
+                  onStop={() => stop()}
+                />
               </div>
-            )}
-            <div hidden={Boolean(pendingQuestion)}>
-              <PromptForm
-                isBusy={isBusy}
-                onSubmit={submitMessage}
-                onStop={() => stop()}
-              />
             </div>
           </div>
         </div>
+        <ProjectSummary fields={fields} variant="desktop" />
       </main>
     </>
   )
