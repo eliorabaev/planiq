@@ -1,8 +1,7 @@
 "use client"
 
 import * as React from "react"
-import Image from "next/image"
-
+import { SiteBrand } from "@/components/site-header"
 import { Suggestions } from "@/components/suggestions"
 import { Button } from "@/components/ui/button"
 import { Textarea } from "@/components/ui/textarea"
@@ -38,8 +37,11 @@ export function ProjectEntry({
 
   return (
     <main className="min-h-0 flex-1 overflow-y-auto">
-      <div className="mx-auto grid min-h-full max-w-6xl content-center items-center gap-12 px-4 py-10 sm:px-6 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)] lg:px-10 lg:py-16">
+      <div className="mx-auto grid min-h-full max-w-3xl content-center px-4 py-8 sm:px-6 sm:py-12">
         <div className="max-w-[45rem] min-w-0">
+          <div className="mb-5">
+            <SiteBrand large />
+          </div>
           <h1 className="text-[clamp(2.25rem,7vw,4.5rem)] leading-[1.13] font-black">
             מבקשות כלליות{" "}
             <span className="block text-primary">לדרישות ברורות.</span>
@@ -89,14 +91,6 @@ export function ProjectEntry({
             </Button>
           </form>
         </div>
-        <Image
-          src="/images/questions-to-requirements.webp"
-          alt=""
-          width={1448}
-          height={1086}
-          sizes="(min-width: 64rem) 22rem, 0px"
-          className="hidden h-auto w-full max-w-88 lg:block"
-        />
       </div>
     </main>
   )

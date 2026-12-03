@@ -1,17 +1,25 @@
 import { type InferUITools, type UIDataTypes, type UIMessage } from "ai"
 
+import type { ProjectSession } from "@/lib/project-state"
 import { askUser } from "./ask_user"
 import { githubRepo } from "./github_repo"
+import { createUpdateProjectStateTool } from "./update_project_state"
 import { getWebSearch } from "./web_search"
 
-const baseTools = {
-  github_repo: githubRepo,
-  ask_user: askUser,
+export function getDiscoveryTools(session?: ProjectSession) {
+  return {
+    ask_user: askUser,
+    update_project_state: createUpdateProjectStateTool(session),
+  }
 }
 
 export function getTools(modelId: string) {
+  const tools = {
+    ...getDiscoveryTools(),
+    github_repo: githubRepo,
+  }
   const webSearch = getWebSearch(modelId)
-  return webSearch ? { ...baseTools, web_search: webSearch } : baseTools
+  return webSearch ? { ...tools, web_search: webSearch } : tools
 }
 
 export type ChatUIMessage = UIMessage<
@@ -20,7 +28,9 @@ export type ChatUIMessage = UIMessage<
     reasoningDurations?: Record<number, number>
   },
   UIDataTypes,
-  InferUITools<typeof baseTools> & {
+  InferUITools<
+    ReturnType<typeof getDiscoveryTools> & { github_repo: typeof githubRepo }
+  > & {
     web_search: {
       input: { query?: string }
       output: unknown

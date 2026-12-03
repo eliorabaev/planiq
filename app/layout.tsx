@@ -2,7 +2,6 @@ import { DirectionProvider } from "@base-ui/react/direction-provider"
 import { Geist_Mono, Heebo } from "next/font/google"
 
 import "./globals.css"
-import { SiteHeader } from "@/components/site-header"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { cn } from "@/lib/utils"
 
@@ -30,10 +29,7 @@ export default function RootLayout({
       <body>
         <DirectionProvider direction="rtl">
           <TooltipProvider>
-            <div className="flex h-svh flex-col">
-              <SiteHeader />
-              {children}
-            </div>
+            <div className="flex h-svh flex-col">{children}</div>
           </TooltipProvider>
         </DirectionProvider>
       </body>

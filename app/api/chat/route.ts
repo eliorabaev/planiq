@@ -8,8 +8,10 @@ import {
   validateUIMessages,
 } from "ai"
 
+import { DISCOVERY_PROMPT } from "@/lib/discovery-prompt"
 import { GEMINI_MODEL, getChatModels, isModelAllowed } from "@/lib/models"
-import { getTools, type ChatUIMessage } from "@/tools"
+import { replayProjectSession } from "@/lib/project-state"
+import { getDiscoveryTools, getTools, type ChatUIMessage } from "@/tools"
 
 export const maxDuration = 30
 
@@ -49,26 +51,48 @@ export async function POST(req: Request) {
     )
   }
 
-  const tools = getTools(modelId)
-
   // Validate the shape of every message and tool part before trusting it.
   let messages: ChatUIMessage[]
   try {
     const validated = await validateUIMessages<ChatUIMessage>({
       messages: (body as { messages?: unknown })?.messages,
-      tools: tools as Parameters<typeof validateUIMessages>[0]["tools"],
+      tools: getTools(modelId) as Parameters<
+        typeof validateUIMessages
+      >[0]["tools"],
     })
+    if (validated.some((message) => message.role === "system")) {
+      return Response.json({ error: "Invalid messages." }, { status: 400 })
+    }
     messages = validated
   } catch {
     return Response.json({ error: "Invalid messages." }, { status: 400 })
   }
 
+  const projectSession = replayProjectSession(messages)
+  const conversation = messages.map((message): ChatUIMessage => {
+    if (message.role !== "assistant") return message
+
+    return {
+      ...message,
+      parts: message.parts.map((part) =>
+        part.type === "tool-update_project_state" &&
+        part.state === "output-available"
+          ? {
+              ...part,
+              output: projectSession.updates.get(part) ?? { fields: [] },
+            }
+          : part
+      ),
+    }
+  })
+
   const result = streamText({
     model: usesGemini
       ? createGoogle({ apiKey: geminiApiKey })(modelId)
       : modelId,
-    messages: await convertToModelMessages(messages),
-    tools,
+    system: DISCOVERY_PROMPT,
+    messages: await convertToModelMessages(conversation),
+    tools: getDiscoveryTools(projectSession),
     stopWhen: isStepCount(5),
     maxOutputTokens: MAX_OUTPUT_TOKENS,
     abortSignal: req.signal,
