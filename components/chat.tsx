@@ -4,12 +4,15 @@ import { useChat } from "@ai-sdk/react"
 import { lastAssistantMessageIsCompleteWithToolCalls } from "ai"
 import { ArrowDownIcon } from "lucide-react"
 import Image from "next/image"
+import { useRef, useState } from "react"
 
 import { type GatewayModel } from "@/lib/models"
+import { buildProjectBrief } from "@/lib/project-brief"
 import { readProjectState } from "@/lib/project-state"
 import { type ChatUIMessage } from "@/tools"
 import { ChatMessage } from "@/components/chat-message"
 import { ProjectEntry } from "@/components/project-entry"
+import { ProjectReview } from "@/components/project-review"
 import { ProjectSummary } from "@/components/project-summary"
 import { PromptForm } from "@/components/prompt-form"
 import { QuestionCard } from "@/components/question-card"
@@ -28,6 +31,10 @@ import {
 const conversationColumn = "mx-auto w-full max-w-2xl px-4 sm:px-6"
 
 export function Chat({ models }: { models: GatewayModel[] }) {
+  const [review, setReview] = useState<"unstarted" | "open" | "closed">(
+    "unstarted"
+  )
+  const reviewTrigger = useRef<HTMLButtonElement>(null)
   const {
     messages,
     sendMessage,
@@ -69,6 +76,13 @@ export function Chat({ models }: { models: GatewayModel[] }) {
 
   const { fields } = readProjectState(messages)
   const isBusy = status === "submitted" || status === "streaming"
+  const isReviewOpen = review === "open"
+
+  const description =
+    messages
+      .find(({ role }) => role === "user")
+      ?.parts.flatMap((part) => (part.type === "text" ? [part.text] : []))
+      .join("") ?? ""
 
   const lastMessage = messages.at(-1)
   const pendingQuestion =
@@ -103,20 +117,39 @@ export function Chat({ models }: { models: GatewayModel[] }) {
   return (
     <>
       <SiteHeader />
-      <main className="mx-auto flex min-h-0 w-full max-w-7xl flex-1 flex-col lg:grid lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)] lg:grid-rows-[minmax(0,1fr)] lg:px-4">
+      <main
+        hidden={isReviewOpen}
+        className={
+          isReviewOpen
+            ? "hidden"
+            : "mx-auto flex min-h-0 w-full max-w-7xl flex-1 flex-col lg:grid lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)] lg:grid-rows-[minmax(0,1fr)] lg:px-4"
+        }
+      >
         <div className="flex min-h-0 min-w-0 flex-1 flex-col">
           <div className="shrink-0 scrollbar-thin scrollbar-gutter-stable overflow-hidden">
             <div className={`${conversationColumn} pt-4 pb-2`}>
-              <h1 className="flex items-center gap-2 border-b border-divider pb-3 text-lg font-bold">
-                <Image
-                  src="/images/clarification-questions.webp"
-                  alt=""
-                  width={24}
-                  height={24}
-                  className="shrink-0"
-                />
-                בירור והגדרת דרישות
-              </h1>
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-divider pb-2">
+                <h1 className="flex items-center gap-2 text-lg font-bold">
+                  <Image
+                    src="/images/clarification-questions.webp"
+                    alt=""
+                    width={24}
+                    height={24}
+                    className="shrink-0"
+                  />
+                  בירור והגדרת דרישות
+                </h1>
+                <Button
+                  ref={reviewTrigger}
+                  type="button"
+                  variant="outline"
+                  className="h-11 rounded-lg"
+                  disabled={isBusy}
+                  onClick={() => setReview("open")}
+                >
+                  {review === "unstarted" ? "יצירת טיוטה" : "פתיחת המסמך"}
+                </Button>
+              </div>
               <ProjectSummary fields={fields} variant="mobile" />
             </div>
           </div>
@@ -236,6 +269,25 @@ export function Chat({ models }: { models: GatewayModel[] }) {
         </div>
         <ProjectSummary fields={fields} variant="desktop" />
       </main>
+      {review !== "unstarted" && (
+        <ProjectReview
+          source={buildProjectBrief({
+            description,
+            fields,
+            openQuestions:
+              pendingQuestion?.state === "input-available"
+                ? pendingQuestion.input.questions.map(
+                    ({ question }) => question
+                  )
+                : [],
+          })}
+          isOpen={isReviewOpen}
+          onBack={() => {
+            setReview("closed")
+            requestAnimationFrame(() => reviewTrigger.current?.focus())
+          }}
+        />
+      )}
     </>
   )
 }
