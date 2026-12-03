@@ -23,6 +23,8 @@ import {
   MessageScrollerViewport,
 } from "@/components/ui/message-scroller"
 
+const conversationColumn = "mx-auto w-full max-w-2xl px-4 sm:px-6"
+
 export function Chat({ models }: { models: GatewayModel[] }) {
   const {
     messages,
@@ -67,13 +69,10 @@ export function Chat({ models }: { models: GatewayModel[] }) {
 
   const lastMessage = messages.at(-1)
   const pendingQuestion =
-    !error && lastMessage?.role === "assistant"
+    !isBusy && !error && lastMessage?.role === "assistant"
       ? lastMessage.parts.find(
           (part): part is Extract<typeof part, { type: "tool-ask_user" }> =>
-            part.type === "tool-ask_user" &&
-            (isBusy
-              ? part.state === "input-streaming"
-              : part.state === "input-available")
+            part.type === "tool-ask_user" && part.state === "input-available"
         )
       : undefined
 
@@ -102,29 +101,33 @@ export function Chat({ models }: { models: GatewayModel[] }) {
     <>
       <SiteHeader />
       <main className="mx-auto flex min-h-0 w-full flex-1 flex-col">
-        <div className="mx-auto w-full max-w-3xl px-4 pt-4 pb-2 sm:px-6">
-          <h1 className="flex items-center gap-2 border-b border-divider pb-3 text-lg font-bold">
-            <Image
-              src="/images/clarification-questions.webp"
-              alt=""
-              width={36}
-              height={36}
-              className="shrink-0"
-            />
-            בירור והגדרת דרישות
-          </h1>
+        <div className="shrink-0 scrollbar-thin scrollbar-gutter-stable overflow-hidden">
+          <div className={`${conversationColumn} pt-4 pb-2`}>
+            <h1 className="flex items-center gap-2 border-b border-divider pb-3 text-lg font-bold">
+              <Image
+                src="/images/clarification-questions.webp"
+                alt=""
+                width={24}
+                height={24}
+                className="shrink-0"
+              />
+              בירור והגדרת דרישות
+            </h1>
+          </div>
         </div>
         <MessageScrollerProvider>
           <MessageScroller className="flex-1">
             <MessageScrollerViewport>
-              <MessageScrollerContent className="mx-auto w-full max-w-3xl gap-4 px-4 py-4 sm:px-6">
+              <MessageScrollerContent
+                className={`${conversationColumn} gap-4 py-4`}
+              >
                 <div
                   role="log"
                   aria-label="שיחת אפיון הפרויקט"
                   aria-busy={isBusy}
                   className="flex min-w-0 flex-col gap-5"
                 >
-                  {messages.map((message) => (
+                  {messages.map((message, index) => (
                     <MessageScrollerItem
                       key={message.id}
                       messageId={message.id}
@@ -132,6 +135,7 @@ export function Chat({ models }: { models: GatewayModel[] }) {
                     >
                       <ChatMessage
                         message={message}
+                        isProjectDescription={index === 0}
                         isStreaming={isBusy && message.id === lastMessage?.id}
                         isCurrent={
                           !pendingQuestion && message.id === lastMessage?.id
@@ -151,12 +155,24 @@ export function Chat({ models }: { models: GatewayModel[] }) {
                 <p
                   role="status"
                   className={
-                    status === "submitted"
-                      ? "text-sm text-muted-foreground"
+                    isBusy
+                      ? "flex items-center gap-2 text-sm text-muted-foreground"
                       : "sr-only"
                   }
                 >
-                  {status === "submitted" ? "מכינים את התגובה…" : ""}
+                  {isBusy && (
+                    <>
+                      <span
+                        aria-hidden="true"
+                        className="flex gap-1 text-brand-red-dark"
+                      >
+                        <span className="size-1.5 rounded-full bg-current motion-safe:animate-pulse" />
+                        <span className="size-1.5 rounded-full bg-current motion-safe:animate-pulse motion-safe:[animation-delay:150ms]" />
+                        <span className="size-1.5 rounded-full bg-current motion-safe:animate-pulse motion-safe:[animation-delay:300ms]" />
+                      </span>
+                      מכינים את התגובה…
+                    </>
+                  )}
                 </p>
                 {pendingQuestion && (
                   <QuestionCard
@@ -180,34 +196,36 @@ export function Chat({ models }: { models: GatewayModel[] }) {
           </MessageScroller>
         </MessageScrollerProvider>
 
-        <div className="mx-auto w-full max-w-3xl space-y-2 px-4 pb-4 sm:px-6">
-          {error && (
-            <div className="flex flex-wrap items-center gap-2">
-              <Alert
-                variant="destructive"
-                className="w-auto flex-1 rounded-lg text-start"
-              >
-                <AlertTitle>לא הצלחנו לקבל תשובה.</AlertTitle>
-                <AlertDescription>
-                  התשובות שלכם עדיין מופיעות בשיחה.
-                </AlertDescription>
-              </Alert>
-              <Button
-                type="button"
-                variant="outline"
-                size="lg"
-                onClick={retryResponse}
-              >
-                ניסיון חוזר
-              </Button>
+        <div className="shrink-0 scrollbar-thin scrollbar-gutter-stable overflow-hidden">
+          <div className={`${conversationColumn} space-y-2 pt-1 pb-4`}>
+            {error && (
+              <div className="flex flex-wrap items-center gap-2">
+                <Alert
+                  variant="destructive"
+                  className="w-auto flex-1 rounded-lg text-start"
+                >
+                  <AlertTitle>לא הצלחנו לקבל תשובה.</AlertTitle>
+                  <AlertDescription>
+                    התשובות שלכם עדיין מופיעות בשיחה.
+                  </AlertDescription>
+                </Alert>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="lg"
+                  onClick={retryResponse}
+                >
+                  ניסיון חוזר
+                </Button>
+              </div>
+            )}
+            <div hidden={Boolean(pendingQuestion)}>
+              <PromptForm
+                isBusy={isBusy}
+                onSubmit={submitMessage}
+                onStop={() => stop()}
+              />
             </div>
-          )}
-          <div hidden={pendingQuestion?.state === "input-available"}>
-            <PromptForm
-              isBusy={isBusy}
-              onSubmit={submitMessage}
-              onStop={() => stop()}
-            />
           </div>
         </div>
       </main>
