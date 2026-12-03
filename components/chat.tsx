@@ -1,8 +1,8 @@
 "use client"
 
-import * as React from "react"
 import { useChat } from "@ai-sdk/react"
 import { lastAssistantMessageIsCompleteWithToolCalls } from "ai"
+import { ArrowDownIcon } from "lucide-react"
 
 import { type GatewayModel } from "@/lib/models"
 import { type ChatUIMessage } from "@/tools"
@@ -10,9 +10,8 @@ import { ChatMessage } from "@/components/chat-message"
 import { ProjectEntry } from "@/components/project-entry"
 import { PromptForm } from "@/components/prompt-form"
 import { QuestionCard } from "@/components/question-card"
-import { StatusIcon } from "@/components/status-icon"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
-import { Message, MessageContent } from "@/components/ui/message"
+import { Button } from "@/components/ui/button"
 import {
   MessageScroller,
   MessageScrollerButton,
@@ -21,11 +20,8 @@ import {
   MessageScrollerProvider,
   MessageScrollerViewport,
 } from "@/components/ui/message-scroller"
-import { Trace, TraceIcon, TraceLine, TraceTitle } from "@/components/ui/trace"
 
 export function Chat({ models }: { models: GatewayModel[] }) {
-  const [model, setModel] = React.useState(models[0]?.id ?? "")
-
   const {
     messages,
     sendMessage,
@@ -33,6 +29,7 @@ export function Chat({ models }: { models: GatewayModel[] }) {
     status,
     stop,
     error,
+    setMessages,
     addToolOutput,
   } = useChat<ChatUIMessage>({
     // Resume the conversation automatically once the user has answered the
@@ -40,12 +37,10 @@ export function Chat({ models }: { models: GatewayModel[] }) {
     sendAutomaticallyWhen: lastAssistantMessageIsCompleteWithToolCalls,
   })
 
-  const resolvedModel = models.some((m) => m.id === model)
-    ? model
-    : (models[0]?.id ?? "")
+  const requestOptions = { body: { model: models[0]?.id } }
 
   function submitMessage(text: string) {
-    return sendMessage({ text }, { body: { model: resolvedModel } })
+    return sendMessage({ text }, requestOptions)
   }
 
   if (messages.length === 0) {
@@ -56,93 +51,140 @@ export function Chat({ models }: { models: GatewayModel[] }) {
 
   const lastMessage = messages.at(-1)
   const pendingQuestion =
-    lastMessage?.role === "assistant"
+    !error && lastMessage?.role === "assistant"
       ? lastMessage.parts.find(
           (part): part is Extract<typeof part, { type: "tool-ask_user" }> =>
             part.type === "tool-ask_user" &&
-            (part.state === "input-streaming" ||
-              part.state === "input-available")
+            (isBusy
+              ? part.state === "input-streaming"
+              : part.state === "input-available")
         )
       : undefined
 
+  function retryResponse() {
+    if (!lastMessage) return
+
+    const lastAnswerIndex = lastMessage.parts.findLastIndex(
+      (part) =>
+        part.type === "tool-ask_user" && part.state === "output-available"
+    )
+
+    // Regenerating drops the last assistant message, including its tool answers.
+    if (lastAnswerIndex === -1) return regenerate(requestOptions)
+
+    setMessages([
+      ...messages.slice(0, -1),
+      {
+        ...lastMessage,
+        parts: lastMessage.parts.slice(0, lastAnswerIndex + 1),
+      },
+    ])
+    return sendMessage(undefined, requestOptions)
+  }
+
   return (
-    <div className="mx-auto flex min-h-0 w-full flex-1 flex-col">
+    <main className="mx-auto flex min-h-0 w-full flex-1 flex-col">
+      <div className="mx-auto w-full max-w-3xl px-4 pt-4 pb-2 sm:px-6">
+        <h1 className="border-b border-divider pb-3 text-lg font-bold">
+          בירור והגדרת דרישות
+        </h1>
+      </div>
       <MessageScrollerProvider>
         <MessageScroller className="flex-1">
           <MessageScrollerViewport>
-            <MessageScrollerContent className="mx-auto flex w-full max-w-2xl flex-col gap-6 px-6 py-6">
-              {messages.map((message) => (
-                <MessageScrollerItem
-                  key={message.id}
-                  messageId={message.id}
-                  scrollAnchor={message.role === "user"}
-                >
-                  <ChatMessage
-                    message={message}
-                    isStreaming={isBusy && message.id === lastMessage?.id}
-                    onRetry={
-                      !isBusy && message.id === lastMessage?.id
-                        ? () =>
-                            regenerate({
-                              messageId: message.id,
-                              body: { model: resolvedModel },
-                            })
-                        : undefined
-                    }
-                  />
-                </MessageScrollerItem>
-              ))}
-              {status === "submitted" && (
-                <MessageScrollerItem messageId="thinking">
-                  <Message>
-                    <MessageContent>
-                      <Trace>
-                        <TraceLine status="running">
-                          <TraceIcon>
-                            <StatusIcon status="running" />
-                          </TraceIcon>
-                          <TraceTitle>Thinking</TraceTitle>
-                        </TraceLine>
-                      </Trace>
-                    </MessageContent>
-                  </Message>
-                </MessageScrollerItem>
+            <MessageScrollerContent className="mx-auto w-full max-w-3xl gap-4 px-4 py-4 sm:px-6">
+              <div
+                role="log"
+                aria-label="שיחת אפיון הפרויקט"
+                aria-busy={isBusy}
+                className="flex min-w-0 flex-col gap-5"
+              >
+                {messages.map((message) => (
+                  <MessageScrollerItem
+                    key={message.id}
+                    messageId={message.id}
+                    scrollAnchor={message.role === "user"}
+                  >
+                    <ChatMessage
+                      message={message}
+                      isStreaming={isBusy && message.id === lastMessage?.id}
+                      isCurrent={
+                        !pendingQuestion && message.id === lastMessage?.id
+                      }
+                      onRetry={
+                        !isBusy &&
+                        !error &&
+                        !pendingQuestion &&
+                        message.id === lastMessage?.id
+                          ? retryResponse
+                          : undefined
+                      }
+                    />
+                  </MessageScrollerItem>
+                ))}
+              </div>
+              <p
+                role="status"
+                className={
+                  status === "submitted"
+                    ? "text-sm text-muted-foreground"
+                    : "sr-only"
+                }
+              >
+                {status === "submitted" ? "מכינים את התגובה…" : ""}
+              </p>
+              {pendingQuestion && (
+                <QuestionCard
+                  part={pendingQuestion}
+                  onAnswer={(toolCallId, answer) =>
+                    addToolOutput({
+                      tool: "ask_user",
+                      toolCallId,
+                      output: answer,
+                      options: requestOptions,
+                    })
+                  }
+                />
               )}
             </MessageScrollerContent>
-            {pendingQuestion && (
-              <QuestionCard
-                part={pendingQuestion}
-                onAnswer={(toolCallId, answer) =>
-                  addToolOutput({
-                    tool: "ask_user",
-                    toolCallId,
-                    output: answer,
-                    options: { body: { model: resolvedModel } },
-                  })
-                }
-              />
-            )}
           </MessageScrollerViewport>
-          <MessageScrollerButton />
+          <MessageScrollerButton>
+            <ArrowDownIcon aria-hidden="true" />
+            <span className="sr-only">לסוף השיחה</span>
+          </MessageScrollerButton>
         </MessageScroller>
       </MessageScrollerProvider>
 
-      <div className="mx-auto flex w-full max-w-2xl flex-col gap-2 px-6 pb-6">
+      <div className="mx-auto w-full max-w-3xl space-y-2 px-4 pb-4 sm:px-6">
         {error && (
-          <Alert variant="destructive">
-            <AlertTitle>Request failed</AlertTitle>
-            <AlertDescription>{error.message}</AlertDescription>
-          </Alert>
+          <div className="flex flex-wrap items-center gap-2">
+            <Alert
+              variant="destructive"
+              className="w-auto flex-1 rounded-lg text-start"
+            >
+              <AlertTitle>לא הצלחנו לקבל תשובה.</AlertTitle>
+              <AlertDescription>
+                התשובות שלכם עדיין מופיעות בשיחה.
+              </AlertDescription>
+            </Alert>
+            <Button
+              type="button"
+              variant="outline"
+              size="lg"
+              onClick={retryResponse}
+            >
+              ניסיון חוזר
+            </Button>
+          </div>
         )}
-        <PromptForm
-          models={models}
-          model={resolvedModel}
-          onModelChange={setModel}
-          isBusy={isBusy}
-          onSubmit={submitMessage}
-          onStop={() => stop()}
-        />
+        <div hidden={pendingQuestion?.state === "input-available"}>
+          <PromptForm
+            isBusy={isBusy}
+            onSubmit={submitMessage}
+            onStop={() => stop()}
+          />
+        </div>
       </div>
-    </div>
+    </main>
   )
 }

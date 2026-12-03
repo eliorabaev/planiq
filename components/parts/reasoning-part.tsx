@@ -32,10 +32,10 @@ export function ReasoningPart({
       <TraceIcon>
         <StatusIcon status={status} />
       </TraceIcon>
-      <TraceTitle>{running ? "Thinking" : "Thought"}</TraceTitle>
+      <TraceTitle>{running ? "מנתחים את המידע…" : "ניתוח המידע"}</TraceTitle>
       {!running && duration !== undefined && (
         <TraceDescription>
-          {Math.max(1, Math.round(duration / 1000))}s
+          {Math.max(1, Math.round(duration / 1000))} שנ׳
         </TraceDescription>
       )}
     </TraceLine>
@@ -49,7 +49,7 @@ export function ReasoningPart({
   return (
     <TraceCollapsible open={open ?? running} onOpenChange={setOpen}>
       <TraceCollapsibleTrigger>{line}</TraceCollapsibleTrigger>
-      <TraceCollapsibleContent className="whitespace-pre-wrap">
+      <TraceCollapsibleContent dir="auto" className="whitespace-pre-wrap">
         {part.text}
       </TraceCollapsibleContent>
     </TraceCollapsible>

@@ -32,7 +32,7 @@ export function MessageActions({
   return (
     <MessageFooter className="px-0">
       <MessageAction
-        label={copied ? "Copied" : "Copy"}
+        label={copied ? "הועתק" : "העתקת ההודעה"}
         onClick={() => {
           navigator.clipboard
             .writeText(text)
@@ -42,8 +42,11 @@ export function MessageActions({
       >
         {copied ? <CheckIcon /> : <CopyIcon />}
       </MessageAction>
+      <span role="status" className="sr-only">
+        {copied ? "ההודעה הועתקה" : null}
+      </span>
       {onRetry && (
-        <MessageAction label="Retry" onClick={onRetry}>
+        <MessageAction label="ניסיון חוזר" onClick={onRetry}>
           <RefreshCcwIcon />
         </MessageAction>
       )}
@@ -61,8 +64,10 @@ function MessageAction({
       <TooltipTrigger
         render={
           <Button
+            type="button"
             variant="ghost"
             size="icon-sm"
+            className="size-11 rounded-lg"
             aria-label={label}
             {...props}
           />

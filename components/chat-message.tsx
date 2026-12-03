@@ -13,7 +13,7 @@ import { SourcesPart } from "@/components/parts/sources-part"
 import { TextPart } from "@/components/parts/text-part"
 import { WebSearchPart } from "@/components/parts/web-search-part"
 import { Bubble, BubbleContent } from "@/components/ui/bubble"
-import { Message, MessageContent } from "@/components/ui/message"
+import { Message, MessageContent, MessageHeader } from "@/components/ui/message"
 import { Trace } from "@/components/ui/trace"
 
 type StepPart = Extract<
@@ -25,10 +25,12 @@ type StepPart = Extract<
 
 export function ChatMessage({
   message,
+  isCurrent = false,
   isStreaming = false,
   onRetry,
 }: {
   message: ChatUIMessage
+  isCurrent?: boolean
   isStreaming?: boolean
   onRetry?: () => void
 }) {
@@ -36,12 +38,21 @@ export function ChatMessage({
     return (
       <Message align="end">
         <MessageContent>
-          <Bubble align="end" variant="muted">
-            <BubbleContent>
-              {message.parts
-                .filter((part) => part.type === "text")
-                .map((part) => part.text)
-                .join("")}
+          <Bubble
+            align="end"
+            variant="secondary"
+            className="max-w-full sm:max-w-[85%]"
+          >
+            <BubbleContent className="rounded-lg border-divider px-4 py-3 text-base">
+              <p className="mb-1 text-sm font-semibold text-muted-foreground">
+                התשובה שלכם
+              </p>
+              <p dir="auto" className="whitespace-pre-wrap">
+                {message.parts
+                  .filter((part) => part.type === "text")
+                  .map((part) => part.text)
+                  .join("")}
+              </p>
             </BubbleContent>
           </Bubble>
         </MessageContent>
@@ -60,6 +71,11 @@ export function ChatMessage({
   return (
     <Message align="start">
       <MessageContent>
+        {blocks.length > 0 && (
+          <MessageHeader className="px-0 text-sm font-semibold text-brand-red-dark">
+            עוזר האפיון
+          </MessageHeader>
+        )}
         {blocks.map((block, index) =>
           Array.isArray(block) ? (
             <Trace key={index}>
@@ -100,7 +116,17 @@ export function ChatMessage({
               })}
             </Trace>
           ) : (
-            <TextPart key={index} part={block} />
+            <div
+              key={index}
+              dir="auto"
+              className={
+                isCurrent
+                  ? "rounded-lg border border-divider bg-card px-4 py-3 [&>.typeset-docs]:text-xl [&>.typeset-docs]:leading-snug sm:[&>.typeset-docs]:text-2xl"
+                  : undefined
+              }
+            >
+              <TextPart part={block} />
+            </div>
           )
         )}
         {!isStreaming && <SourcesPart parts={message.parts} />}

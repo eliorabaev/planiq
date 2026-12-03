@@ -3,8 +3,6 @@
 import * as React from "react"
 import { ArrowUpIcon, SquareIcon } from "lucide-react"
 
-import { type GatewayModel } from "@/lib/models"
-import { ModelSelect } from "@/components/model-select"
 import {
   InputGroup,
   InputGroupAddon,
@@ -13,16 +11,10 @@ import {
 } from "@/components/ui/input-group"
 
 export function PromptForm({
-  models,
-  model,
-  onModelChange,
   isBusy,
   onSubmit,
   onStop,
 }: {
-  models: GatewayModel[]
-  model: string
-  onModelChange: (model: string) => void
   isBusy: boolean
   onSubmit: (text: string) => void
   onStop: () => void
@@ -38,17 +30,20 @@ export function PromptForm({
   }
 
   return (
-    <form onSubmit={handleSubmit}>
-      <InputGroup>
+    <form aria-label="מענה לשאלות הבהרה" onSubmit={handleSubmit}>
+      <InputGroup className="rounded-lg border-input bg-card">
         <InputGroupTextarea
-          placeholder="Send a message…"
-          className="p-3.5"
+          aria-label="התשובה שלכם"
+          placeholder="כתבו כאן את התשובה שלכם…"
+          dir={input.trim() ? "auto" : "rtl"}
+          className="max-h-36 overflow-y-auto px-3 py-2.5 text-start md:text-base"
           value={input}
           onChange={(event) => setInput(event.target.value)}
           onKeyDown={(event) => {
             if (
               event.key === "Enter" &&
               !event.shiftKey &&
+              !isBusy &&
               !event.nativeEvent.isComposing
             ) {
               event.preventDefault()
@@ -56,33 +51,28 @@ export function PromptForm({
             }
           }}
         />
-        <InputGroupAddon align="block-end">
-          <ModelSelect
-            models={models}
-            value={model}
-            onValueChange={onModelChange}
-          />
+        <InputGroupAddon align="block-end" className="justify-end">
           {isBusy ? (
             <InputGroupButton
               type="button"
-              size="icon-sm"
+              size="sm"
               variant="outline"
-              aria-label="Stop generating"
-              className="ml-auto"
+              className="h-11 rounded-lg"
               onClick={onStop}
             >
-              <SquareIcon />
+              <SquareIcon aria-hidden="true" />
+              עצירה
             </InputGroupButton>
           ) : (
             <InputGroupButton
               type="submit"
-              size="icon-sm"
+              size="sm"
               variant="default"
-              aria-label="Send message"
-              className="ml-auto"
+              className="h-11 rounded-lg"
               disabled={!input.trim()}
             >
-              <ArrowUpIcon />
+              <ArrowUpIcon aria-hidden="true" />
+              שליחה
             </InputGroupButton>
           )}
         </InputGroupAddon>

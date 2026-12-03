@@ -24,7 +24,9 @@ export function AskUserPart({ part }: { part: AskUserToolPart }) {
             <StatusIcon />
           </TraceIcon>
           <TraceTitle>
-            Asked {count} {count === 1 ? "question" : "questions"}
+            {count === 1
+              ? "תשובה לשאלת הבהרה"
+              : `תשובות ל־${count} שאלות הבהרה`}
           </TraceTitle>
         </TraceLine>
       </TraceCollapsibleTrigger>
@@ -32,8 +34,10 @@ export function AskUserPart({ part }: { part: AskUserToolPart }) {
         <dl className="flex flex-col gap-2">
           {part.output.map((entry) => (
             <div key={entry.question}>
-              <dt>{entry.question}</dt>
-              <dd className="text-foreground">{entry.answer}</dd>
+              <dt dir="auto">{entry.question}</dt>
+              <dd dir="auto" className="text-foreground">
+                {entry.answer}
+              </dd>
             </div>
           ))}
         </dl>

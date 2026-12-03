@@ -28,8 +28,7 @@ export function SourcesPart({ parts }: { parts: ChatMessagePart[] }) {
               <GlobeIcon />
             </TraceIcon>
             <TraceTitle>
-              Used {sources.length}{" "}
-              {sources.length === 1 ? "source" : "sources"}
+              {sources.length === 1 ? "מקור אחד" : `${sources.length} מקורות`}
             </TraceTitle>
           </TraceLine>
         </TraceCollapsibleTrigger>
@@ -47,8 +46,8 @@ export function SourcesPart({ parts }: { parts: ChatMessagePart[] }) {
                     <GlobeIcon />
                   </TraceIcon>
                   <TraceTitle>
-                    {source.title || getHostname(source.url)}
-                    <span className="sr-only"> (opens in a new tab)</span>
+                    <bdi>{source.title || getHostname(source.url)}</bdi>
+                    <span className="sr-only"> (נפתח בלשונית חדשה)</span>
                   </TraceTitle>
                   <TraceIcon>
                     <ArrowUpRightIcon />
