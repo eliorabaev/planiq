@@ -4,23 +4,20 @@ import { Button } from "@/components/ui/button"
 
 const suggestions = [
   {
-    label: "Tell me a story",
-    prompt:
-      "Tell me a short story. Format it in rich markdown: a title heading, a blockquote, a bulleted list, a table, and some bold and italic text.",
+    label: "בנייה",
+    prompt: "אני רוצה לבנות בית פרטי למשפחה שלי.",
   },
   {
-    label: "What's new in Next.js",
-    prompt:
-      "Search the web for the latest Next.js release and summarize what's new.",
+    label: "פיתוח אפליקציה",
+    prompt: "אני רוצה לפתח אפליקציה לקביעת תורים לעסק שלי.",
   },
   {
-    label: "Look up a repo",
-    prompt: "What are the GitHub stats for vercel/next.js?",
+    label: "הפקת אירוע",
+    prompt: "אני רוצה להפיק אירוע לקהילה המקומית.",
   },
   {
-    label: "Plan a dinner",
-    prompt:
-      "Help me plan a birthday dinner — ask me a few clarifying questions first, then suggest a menu.",
+    label: "שיפור תהליך בארגון",
+    prompt: "אני רוצה לשפר את תהליך קליטת העובדים החדשים בארגון.",
   },
 ]
 
@@ -30,12 +27,14 @@ export function Suggestions({
   onSelect: (prompt: string) => void
 }) {
   return (
-    <div className="flex flex-wrap justify-center gap-2">
+    <div className="flex flex-wrap gap-2">
       {suggestions.map((suggestion) => (
         <Button
           key={suggestion.label}
+          type="button"
           variant="outline"
           size="sm"
+          className="h-11 rounded-full text-muted-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
           onClick={() => onSelect(suggestion.prompt)}
         >
           {suggestion.label}
