@@ -27,13 +27,18 @@ import {
   getChatModels,
   isModelAllowed,
 } from "@/lib/models"
+import { logEvent } from "@/lib/logger"
 import {
   applyChatProposal,
   localProjectDecisionsSchema,
   replayProjectSession,
 } from "@/lib/project-state"
 import { getDiscoveryTools, getTools, type ChatUIMessage } from "@/tools"
-import { focusedQuestionSchema, selectFocusedAsk } from "@/tools/ask_user"
+import {
+  buildFallbackQuestion,
+  focusedAskSchema,
+  selectFocusedAsk,
+} from "@/tools/ask_user"
 
 export const maxDuration = 30
 
@@ -284,18 +289,23 @@ ${JSON.stringify({
             issue &&
             candidate &&
             askCount === 1 &&
-            selectFocusedAsk(
-              [candidate.input],
-              issue.id,
-              issue.description.trim()
-            )
-          if (focused && candidate) {
+            selectFocusedAsk([candidate.input], issue.id)
+          if (issue && focused && candidate) {
+            logEvent("info", "discovery.question.selected", {
+              source: "model",
+              profile,
+              issueId: issue.id,
+              topic: issue.topic,
+              choiceCount: focused.questions[0].choices.length,
+              question: focused.questions[0].question,
+            })
             controller.enqueue(candidate)
             if (stepFinished) controller.enqueue({ type: "finish-step" })
             controller.enqueue(chunk)
             return
           }
           if (stepFinished) controller.enqueue({ type: "finish-step" })
+          let curatedGapDrafted = false
           if (!issue) {
             const gap = draftDiscoveryGaps(projectSession.state, profile).find(
               ({ topic }) =>
@@ -321,6 +331,7 @@ ${JSON.stringify({
                 toolCallId
               )
               if (output.accepted) {
+                curatedGapDrafted = true
                 controller.enqueue({ type: "start-step" })
                 controller.enqueue({
                   type: "tool-input-available",
@@ -340,9 +351,34 @@ ${JSON.stringify({
           }
           controller.enqueue({ type: "start-step" })
           if (issue) {
-            const fallback = focusedQuestionSchema.safeParse({
-              question: issue.description,
-              choices: [],
+            const topicQuestion = topics.find(
+              ({ topic }) => topic === issue.topic
+            )?.question
+            const fallbackQuestion = buildFallbackQuestion(issue, topicQuestion)
+            const parsedCandidate = candidate
+              ? focusedAskSchema.safeParse(candidate.input)
+              : undefined
+            const reason = curatedGapDrafted
+              ? "curated_gap_drafted"
+              : askCount === 0
+                ? "no_model_ask"
+                : askCount > 1
+                  ? "multiple_model_asks"
+                  : !parsedCandidate?.success
+                    ? "invalid_ask_schema"
+                    : parsedCandidate.data.issueId !== issue.id
+                      ? "wrong_issue_id"
+                      : "fallback"
+            logEvent("warn", "discovery.question.fallback", {
+              reason,
+              profile,
+              issueId: issue.id,
+              topic: issue.topic,
+              askCount,
+              candidateIssueId: parsedCandidate?.success
+                ? parsedCandidate.data.issueId
+                : undefined,
+              question: fallbackQuestion,
             })
             controller.enqueue({
               type: "tool-input-available",
@@ -351,20 +387,15 @@ ${JSON.stringify({
               input: {
                 issueId: issue.id,
                 questions: [
-                  fallback.success
-                    ? fallback.data
-                    : {
-                        question:
-                          issue.kind === "conflict"
-                            ? "איזה מהפרטים הסותרים צריך להחיל?"
-                            : (topics.find(({ topic }) => topic === issue.topic)
-                                ?.question ?? "מה צריך לקבוע בנושא הפתוח?"),
-                        choices: [],
-                      },
+                  {
+                    question: fallbackQuestion,
+                    choices: [],
+                  },
                 ],
               },
             })
           } else {
+            logEvent("info", "discovery.wrap_up", { profile, askCount })
             const id = crypto.randomUUID()
             controller.enqueue({ type: "text-start", id })
             controller.enqueue({

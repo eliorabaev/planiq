@@ -4,9 +4,9 @@ import { useChat } from "@ai-sdk/react"
 import { lastAssistantMessageIsCompleteWithToolCalls } from "ai"
 import { ArrowDownIcon } from "lucide-react"
 import Image from "next/image"
-import { useRef, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 
-import { type GatewayModel } from "@/lib/models"
+import { GEMINI_MODEL, type GatewayModel } from "@/lib/models"
 import { outstandingIssues } from "@/lib/discovery-context"
 import { detectDiscoveryProfile } from "@/lib/domain-profiles"
 import { buildCanonicalProjectBrief } from "@/lib/project-brief"
@@ -43,6 +43,16 @@ export function Chat({ models }: { models: GatewayModel[] }) {
   const [projectDecisions, setProjectDecisions] = useState<
     LocalProjectDecision[]
   >([])
+  const [briefDraft, setBriefDraft] = useState<{
+    key: string
+    markdown: string
+    fallback: boolean
+  } | null>(null)
+  const [isGeneratingBrief, setIsGeneratingBrief] = useState(false)
+  const briefRequest = useRef<{
+    id: number
+    controller: AbortController
+  } | null>(null)
   const {
     messages,
     sendMessage,
@@ -71,6 +81,12 @@ export function Chat({ models }: { models: GatewayModel[] }) {
       )
     },
   })
+
+  useEffect(() => {
+    return () => {
+      briefRequest.current?.controller.abort()
+    }
+  }, [messages, projectDecisions])
 
   const requestOptions = { body: { model: models[0]?.id, projectDecisions } }
 
@@ -187,6 +203,84 @@ export function Chat({ models }: { models: GatewayModel[] }) {
       ? pendingInput.questions.map(({ question }) => question)
       : undefined
 
+  const deterministicBrief = buildCanonicalProjectBrief({
+    state: session.state,
+    profile: detectDiscoveryProfile(description),
+    description,
+    pendingQuestions,
+  })
+
+  async function generateBriefDraft(targetKey: string) {
+    briefRequest.current?.controller.abort()
+    const requestId = (briefRequest.current?.id ?? 0) + 1
+    const controller = new AbortController()
+    briefRequest.current = { id: requestId, controller }
+    setIsGeneratingBrief(true)
+
+    try {
+      const response = await fetch("/api/brief", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: GEMINI_MODEL.id,
+          messages,
+          projectDecisions,
+          pendingQuestions,
+        }),
+        signal: controller.signal,
+      })
+
+      let markdown = targetKey
+      let fallback = true
+      if (response.ok) {
+        const data = (await response.json()) as {
+          markdown?: unknown
+          fallback?: unknown
+        }
+        if (typeof data.markdown === "string" && data.markdown.trim()) {
+          markdown = data.markdown
+          fallback = Boolean(data.fallback)
+        }
+      }
+
+      // Discard stale generation results if a newer request started or was aborted.
+      if (
+        controller.signal.aborted ||
+        briefRequest.current?.id !== requestId
+      ) {
+        return
+      }
+      setBriefDraft({ key: targetKey, markdown, fallback })
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") return
+      if (
+        controller.signal.aborted ||
+        briefRequest.current?.id !== requestId
+      ) {
+        return
+      }
+      setBriefDraft({ key: targetKey, markdown: targetKey, fallback: true })
+    } finally {
+      if (briefRequest.current?.id === requestId) {
+        setIsGeneratingBrief(false)
+      }
+    }
+  }
+
+  function openReview() {
+    if (review === "unstarted") {
+      setBriefDraft({
+        key: deterministicBrief,
+        markdown: deterministicBrief,
+        fallback: false,
+      })
+      setReview("open")
+      void generateBriefDraft(deterministicBrief)
+      return
+    }
+    setReview("open")
+  }
+
   function retryResponse() {
     if (!lastMessage) return
 
@@ -242,7 +336,7 @@ export function Chat({ models }: { models: GatewayModel[] }) {
                   type="button"
                   variant="outline"
                   className="h-11 rounded-lg"
-                  onClick={() => setReview("open")}
+                  onClick={openReview}
                 >
                   {review === "unstarted" ? "יצירת טיוטה" : "פתיחת המסמך"}
                 </Button>
@@ -368,12 +462,14 @@ export function Chat({ models }: { models: GatewayModel[] }) {
       </main>
       {review !== "unstarted" && (
         <ProjectReview
-          source={buildCanonicalProjectBrief({
-            state: session.state,
-            profile: detectDiscoveryProfile(description),
-            description,
-            pendingQuestions,
-          })}
+          source={briefDraft?.markdown ?? deterministicBrief}
+          sourceKey={deterministicBrief}
+          draftKey={briefDraft?.key ?? deterministicBrief}
+          isGenerating={isGeneratingBrief}
+          fallbackUsed={briefDraft?.fallback ?? false}
+          onRegenerate={() => {
+            void generateBriefDraft(deterministicBrief)
+          }}
           isOpen={isReviewOpen}
           onBack={() => {
             setReview("closed")

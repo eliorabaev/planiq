@@ -58,33 +58,67 @@ function previewUrl(url: string) {
   return /^(?:https?:\/\/|#)/i.test(url) ? url : ""
 }
 
+/**
+ * Interactive Hebrew RTL review surface for previewing, editing, approving,
+ * copying, and exporting the generated project requirements specification.
+ */
 export function ProjectReview({
   source,
+  sourceKey,
+  draftKey,
+  isGenerating = false,
+  fallbackUsed = false,
+  onRegenerate,
   isOpen,
   onBack,
 }: {
   source: string
+  sourceKey?: string
+  draftKey?: string
+  isGenerating?: boolean
+  fallbackUsed?: boolean
+  onRegenerate?: () => void
   isOpen: boolean
   onBack: () => void
 }) {
-  const [draft, setDraft] = useState({ source, text: source, approved: false })
+  const activeKey = sourceKey ?? source
+  // Standalone callers (without onRegenerate) pin the initial source until explicitly refreshed.
+  const [pinned, setPinned] = useState({ key: activeKey, text: source })
+  const [editedText, setEditedText] = useState<string | null>(null)
+  const [approvedText, setApprovedText] = useState<string | null>(null)
   const [editing, setEditing] = useState(false)
   const [feedback, setFeedback] = useState("")
   const heading = useRef<HTMLHeadingElement>(null)
   const editorId = useId()
-  const needsRefresh = source !== draft.source
-  const approved = draft.approved && !needsRefresh
-  const canExport = Boolean(draft.text.trim()) && !needsRefresh
+
+  const baselineKey = onRegenerate ? (draftKey ?? activeKey) : pinned.key
+  const baselineText = onRegenerate ? source : pinned.text
+  const text = editedText ?? baselineText
+  const hasManualEdits = editedText !== null && editedText !== baselineText
+  const needsRefresh = activeKey !== baselineKey
+  const approved = !needsRefresh && approvedText === text
+  const canExport = Boolean(text.trim()) && !needsRefresh && !isGenerating
   const status = approved ? "אושר על ידיכם" : "טיוטה לבדיקה"
-  const exportText = `> ${status}\n\n${draft.text.trim()}\n`
-  const defaultHeading = `# ${PROJECT_BRIEF_TITLE}\n`
-  const preview = draft.text.startsWith(defaultHeading)
-    ? draft.text.slice(defaultHeading.length)
-    : draft.text
+  const exportText = `> ${status}\n\n${text.trim()}\n`
+  const headingMatch = text.match(/^#\s+([^\n]+)\n?/u)
+  const documentTitle = headingMatch?.[1]?.trim() || PROJECT_BRIEF_TITLE
+  const preview = headingMatch ? text.slice(headingMatch[0].length) : text
 
   useEffect(() => {
     if (isOpen) heading.current?.focus()
   }, [isOpen])
+
+  function handleRefresh() {
+    setEditedText(null)
+    setApprovedText(null)
+    setFeedback("")
+    if (onRegenerate) {
+      onRegenerate()
+      return
+    }
+    setPinned({ key: activeKey, text: source })
+    heading.current?.focus()
+  }
 
   async function copyDocument() {
     try {
@@ -127,7 +161,7 @@ export function ProjectReview({
             tabIndex={-1}
             className="text-2xl font-bold sm:text-3xl"
           >
-            {PROJECT_BRIEF_TITLE}
+            {documentTitle}
           </h1>
           <p
             role="status"
@@ -137,35 +171,88 @@ export function ProjectReview({
           </p>
         </div>
 
+        {isGenerating && (
+          <div
+            role="status"
+            className="flex items-center gap-2 rounded-lg border border-divider bg-card px-4 py-3 text-sm text-muted-foreground"
+          >
+            <span
+              aria-hidden="true"
+              className="flex gap-1 text-brand-red-dark"
+            >
+              <span className="size-1.5 rounded-full bg-current motion-safe:animate-pulse" />
+              <span className="size-1.5 rounded-full bg-current motion-safe:animate-pulse motion-safe:[animation-delay:150ms]" />
+              <span className="size-1.5 rounded-full bg-current motion-safe:animate-pulse motion-safe:[animation-delay:300ms]" />
+            </span>
+            מנסחים את טיוטת מסמך האפיון…
+          </div>
+        )}
+
+        {!isGenerating && fallbackUsed && !needsRefresh && (
+          <div
+            role="status"
+            className="space-y-2 border-s-2 border-border ps-3"
+          >
+            <p className="text-sm text-muted-foreground">
+              המסמך נוצר במצב גיבוי דטרמיניסטי משום שניסוח ה־AI לא היה זמין.
+              אפשר לערוך, לאשר ולייצא אותו כרגיל
+              {onRegenerate ? " או לנסות ניסוח מחדש." : "."}
+              {hasManualEdits && onRegenerate
+                ? " ניסוח מחדש יחליף את העריכות שלכם."
+                : ""}
+            </p>
+            {onRegenerate && (
+              <Button
+                variant="outline"
+                type="button"
+                className={actionClassName}
+                onClick={handleRefresh}
+              >
+                ניסוח מחדש
+              </Button>
+            )}
+          </div>
+        )}
+
         {needsRefresh && (
           <div className="space-y-2 border-s-2 border-border ps-3">
             <p className="text-sm text-muted-foreground">
               פרטי הפרויקט השתנו. כדי לאשר או לייצא, יש לעדכן את הטיוטה.
-              {draft.text !== draft.source && " העדכון יחליף את העריכות שלכם."}
+              {hasManualEdits && " העדכון יחליף את העריכות שלכם."}
             </p>
             <Button
               variant="outline"
               type="button"
               className={actionClassName}
-              onClick={() => {
-                setDraft({ source, text: source, approved: false })
-                setFeedback("")
-                heading.current?.focus()
-              }}
+              disabled={isGenerating}
+              onClick={handleRefresh}
             >
               החלפת הטיוטה בגרסה מעודכנת
             </Button>
           </div>
         )}
 
-        <Button
-          variant="outline"
-          type="button"
-          className={actionClassName}
-          onClick={() => setEditing(!editing)}
-        >
-          {editing ? "תצוגת המסמך" : "עריכת המסמך"}
-        </Button>
+        <div className="flex flex-wrap gap-2">
+          <Button
+            variant="outline"
+            type="button"
+            className={actionClassName}
+            onClick={() => setEditing(!editing)}
+          >
+            {editing ? "תצוגת המסמך" : "עריכת המסמך"}
+          </Button>
+          {onRegenerate && !needsRefresh && !fallbackUsed && (
+            <Button
+              variant="outline"
+              type="button"
+              className={actionClassName}
+              disabled={isGenerating}
+              onClick={handleRefresh}
+            >
+              ניסוח מחדש
+            </Button>
+          )}
+        </div>
 
         {editing ? (
           <div className="space-y-2">
@@ -177,13 +264,10 @@ export function ProjectReview({
               dir="rtl"
               rows={12}
               className="max-h-[65svh] resize-y rounded-lg border-divider bg-card p-4 text-base"
-              value={draft.text}
+              value={text}
               onChange={(event) => {
-                setDraft({
-                  ...draft,
-                  text: event.currentTarget.value,
-                  approved: false,
-                })
+                setEditedText(event.currentTarget.value)
+                setApprovedText(null)
                 setFeedback("")
               }}
             />
@@ -206,7 +290,7 @@ export function ProjectReview({
             className={actionClassName}
             disabled={!canExport || approved}
             onClick={() => {
-              setDraft({ ...draft, approved: true })
+              setApprovedText(text)
               setFeedback("")
             }}
           >

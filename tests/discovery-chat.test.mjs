@@ -12,7 +12,11 @@ import {
   applyChatProposal,
   replayProjectSession,
 } from "../lib/project-state.ts"
-import { askUser, selectFocusedAsk } from "../tools/ask_user.ts"
+import {
+  askUser,
+  buildFallbackQuestion,
+  selectFocusedAsk,
+} from "../tools/ask_user.ts"
 
 const question = "מה מסגרת התקציב לפרויקט?"
 const issue = {
@@ -56,12 +60,89 @@ test("question boundary rejects batches, duplicates, malformed choices and other
     [other],
     [{ ...focused, questions: [...focused.questions, ...focused.questions] }],
     [withQuestion("מה התקציב? ומתי?")],
+    [withQuestion("הגדרת תקציב ללא סימן שאלה.")],
     [withQuestion(question, ["א", "א", "ב"])],
     [withQuestion(question, ["א", "ב"])],
   ]) {
-    assert.equal(selectFocusedAsk(candidates, issue.id, question), undefined)
+    assert.equal(selectFocusedAsk(candidates, issue.id), undefined)
   }
-  assert.deepEqual(selectFocusedAsk([focused], issue.id, question), focused)
+  assert.deepEqual(selectFocusedAsk([focused], issue.id), focused)
+
+  // Decoupled natural question wording for the same issue (including declarative descriptions) is accepted.
+  const rephrased = withQuestion("מה התקציב המשוער שהוקצה לגרסה הראשונה?")
+  assert.deepEqual(selectFocusedAsk([rephrased], issue.id), rephrased)
+
+  const declarativeIssueId = "barbershop_availability"
+  const contextualAsk = {
+    issueId: declarativeIssueId,
+    questions: [
+      {
+        question: "איך תרצו לנהל את השעות הפנויות לקביעת תורים?",
+        choices: [],
+      },
+    ],
+  }
+  assert.deepEqual(
+    selectFocusedAsk([contextualAsk], declarativeIssueId),
+    contextualAsk
+  )
+  assert.equal(selectFocusedAsk([contextualAsk], "unrelated_issue"), undefined)
+})
+
+test("contextual fallback preserves dynamic and declarative issue descriptions across domains", () => {
+  // Already a valid question -> returned as-is.
+  assert.equal(
+    buildFallbackQuestion({
+      kind: "gap",
+      description: "כמה פרקים מתוכננים בעונה הראשונה?",
+    }),
+    "כמה פרקים מתוכננים בעונה הראשונה?"
+  )
+
+  // Declarative dynamic gap -> contextual question preserving the actual topic.
+  const gapFallback = buildFallbackQuestion({
+    kind: "gap",
+    description:
+      "הגדרת אופן ניהול הזמינות והשעות הפנויות לקביעת תורים במספרה.",
+  })
+  assert.equal(
+    gapFallback,
+    "מה צריך לקבוע לגבי הגדרת אופן ניהול הזמינות והשעות הפנויות לקביעת תורים במספרה?"
+  )
+  assert.notEqual(gapFallback, "מה צריך לקבוע בנושא הפתוח?")
+
+  // Unfamiliar domain (podcast studio) declarative gap & conflict fallbacks.
+  assert.equal(
+    buildFallbackQuestion({
+      kind: "gap",
+      description: "אקוסטיקה וציוד הקלטה נדרשים לאולפן הפודקאסט הקהילתי.",
+    }),
+    "מה צריך לקבוע לגבי אקוסטיקה וציוד הקלטה נדרשים לאולפן הפודקאסט הקהילתי?"
+  )
+  assert.equal(
+    buildFallbackQuestion({
+      kind: "conflict",
+      description: "תדירות פרסום הפרקים בין שבועי לדו-שבועי.",
+    }),
+    "איך ליישב את הסתירה לגבי תדירות פרסום הפרקים בין שבועי לדו-שבועי?"
+  )
+
+  // Multi-question description extracts the first valid question cleanly.
+  assert.equal(
+    buildFallbackQuestion({
+      kind: "gap",
+      description: "איזה ציוד הקלטה כבר קיים? והאם נדרש טכנאי קול?",
+    }),
+    "איזה ציוד הקלטה כבר קיים?"
+  )
+
+  // Oversized declarative description truncates safely within the 220-char schema limit.
+  const longFallback = buildFallbackQuestion({
+    kind: "gap",
+    description: "הגדרת דרישות " + "פירוט ".repeat(60),
+  })
+  assert.ok(longFallback.length <= 220)
+  assert.ok(longFallback.endsWith("?"))
 })
 
 test("linked replies replay evidence and outstanding status, including reopen and retry", async () => {

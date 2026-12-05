@@ -293,3 +293,136 @@ test("discovery prioritizes contextual gaps during the interview and before wrap
     assert.equal(wrapUp, !followUp)
   }
 })
+
+test("POST /api/chat accepts natural questions for declarative dynamic issues and falls back contextually across domains", async (t) => {
+  const post = await loadChatRoute()
+  const previousKey = process.env.GEMINI_API_KEY
+  process.env.GEMINI_API_KEY = "offline-test-key"
+  t.after(() => {
+    if (previousKey === undefined) delete process.env.GEMINI_API_KEY
+    else process.env.GEMINI_API_KEY = previousKey
+  })
+
+  // Unfamiliar domain (community podcast) + software domain:
+  // 1) Declarative issue + natural ask_user -> emits model's natural question.
+  // 2) Declarative issue + malformed ask_user (wrong issueId) -> emits contextual fallback, never generic text.
+  const scenarios = [
+    {
+      name: "unfamiliar podcast domain with valid natural question",
+      description: "אנחנו מקימים אולפן פודקאסט קהילתי לשידור פרקים שבועיים.",
+      issue: {
+        id: "podcast_acoustics",
+        topic: "podcast_acoustics",
+        description: "הגדרת תנאי האקוסטיקה וציוד ההקלטה הנדרשים לאולפן.",
+      },
+      modelAsk: {
+        issueId: "podcast_acoustics",
+        questions: [
+          {
+            question: "איזה ציוד הקלטה וטיפול אקוסטי כבר יש לכם במקום?",
+            choices: [],
+          },
+        ],
+      },
+      expectedQuestion: "איזה ציוד הקלטה וטיפול אקוסטי כבר יש לכם במקום?",
+    },
+    {
+      name: "software domain with declarative issue and malformed ask_user falls back contextually",
+      description: "אני רוצה לפתח אפליקציה לקביעת תורים למספרה.",
+      issue: {
+        id: "barbershop_availability",
+        topic: "barbershop_availability",
+        description: "הגדרת אופן ניהול הזמינות והשעות הפנויות לקביעת תורים במספרה.",
+      },
+      modelAsk: {
+        issueId: "wrong_issue_id",
+        questions: [{ question: "שאלה לנושא אחר?", choices: [] }],
+      },
+      expectedQuestion:
+        "מה צריך לקבוע לגבי הגדרת אופן ניהול הזמינות והשעות הפנויות לקביעת תורים במספרה?",
+    },
+  ]
+
+  let queuedSteps = []
+  t.mock.method(globalThis, "fetch", async () => {
+    const parts = queuedSteps.shift() ?? [{ text: "בוצע." }]
+    return new Response(
+      "data: " +
+        JSON.stringify({
+          candidates: [{ content: { role: "model", parts }, finishReason: "STOP" }],
+        }) +
+        "\n\n",
+      { headers: { "content-type": "text/event-stream" } }
+    )
+  })
+
+  for (const scenario of scenarios) {
+    const intake = {
+      id: "intake-1",
+      role: "user",
+      parts: [{ type: "text", text: scenario.description }],
+    }
+    queuedSteps = [
+      [
+        {
+          functionCall: {
+            name: "update_project_state",
+            args: {
+              baseRevision: 0,
+              evidence: [
+                { id: "ev-intake", sourceIndex: 0, quote: scenario.description },
+              ],
+              items: [],
+              issues: [
+                {
+                  ...scenario.issue,
+                  kind: "gap",
+                  evidenceIds: ["ev-intake"],
+                  dependsOnItemIds: [],
+                },
+              ],
+            },
+          },
+          thoughtSignature: "sig-1",
+        },
+      ],
+      [
+        {
+          functionCall: {
+            name: "ask_user",
+            args: scenario.modelAsk,
+          },
+          thoughtSignature: "sig-2",
+        },
+      ],
+    ]
+
+    const response = await post(
+      new Request("http://localhost/api/chat", {
+        method: "POST",
+        body: JSON.stringify({ model: GEMINI_MODEL.id, messages: [intake] }),
+      })
+    )
+    assert.equal(response.status, 200, scenario.name)
+    const chunks = (await response.text())
+      .split("\n")
+      .filter((line) => line.startsWith("data: {"))
+      .map((line) => JSON.parse(line.slice(6)))
+    const asked = chunks.filter(
+      (part) =>
+        part.type === "tool-input-available" && part.toolName === "ask_user"
+    )
+    assert.equal(asked.length, 1, scenario.name)
+    assert.equal(asked[0].input.issueId, scenario.issue.id, scenario.name)
+    assert.equal(
+      asked[0].input.questions[0].question,
+      scenario.expectedQuestion,
+      scenario.name
+    )
+    assert.notEqual(
+      asked[0].input.questions[0].question,
+      "מה צריך לקבוע בנושא הפתוח?",
+      scenario.name
+    )
+  }
+})
