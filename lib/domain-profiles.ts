@@ -232,9 +232,7 @@ export function rankDiscoveryIssues(
     )
   })
   const priority = (issue: ProjectIssue) =>
-    issue.kind === "conflict"
-      ? -1
-      : (priorities.get(issue.topic) ?? priorities.size)
+    issue.kind === "conflict" ? -2 : (priorities.get(issue.topic) ?? -1)
   const seen = new Set<string>()
   return eligible
     .sort((a, b) => priority(a) - priority(b))

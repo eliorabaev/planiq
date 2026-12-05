@@ -242,7 +242,6 @@ export function Chat({ models }: { models: GatewayModel[] }) {
                   type="button"
                   variant="outline"
                   className="h-11 rounded-lg"
-                  disabled={isBusy}
                   onClick={() => setReview("open")}
                 >
                   {review === "unstarted" ? "יצירת טיוטה" : "פתיחת המסמך"}

@@ -2,7 +2,9 @@ import assert from "node:assert/strict"
 import { registerHooks } from "node:module"
 import { test } from "node:test"
 
+import { draftDiscoveryGaps } from "../lib/domain-profiles.ts"
 import { GEMINI_MODEL, getChatModels, isModelAllowed } from "../lib/models.ts"
+import { applyChatProposal, replayProjectSession } from "../lib/project-state.ts"
 
 const gatewayIds = ["anthropic/claude-sonnet-5", "openai/gpt-5.6-terra"]
 
@@ -23,7 +25,7 @@ test("production offers only configured Gemini and development keeps Gateway cho
   }
 })
 
-test("production chat fails closed without a key and sends only direct Gemini requests", async (t) => {
+async function loadChatRoute() {
   const root = new URL("../", import.meta.url)
   const hooks = registerHooks({
     resolve(specifier, context, nextResolve) {
@@ -44,13 +46,15 @@ test("production chat fails closed without a key and sends only direct Gemini re
       return nextResolve(specifier, context)
     },
   })
-  let post
   try {
-    ;({ POST: post } = await import("../app/api/chat/route.ts"))
+    return (await import("../app/api/chat/route.ts")).POST
   } finally {
     hooks.deregister()
   }
+}
 
+test("production chat fails closed without a key and sends only direct Gemini requests", async (t) => {
+  const post = await loadChatRoute()
   const env = {
     NODE_ENV: process.env.NODE_ENV,
     GEMINI_API_KEY: process.env.GEMINI_API_KEY,
@@ -154,4 +158,138 @@ test("production chat fails closed without a key and sends only direct Gemini re
   assert.equal(contents[1].parts[0].functionCall.name, "ask_user")
   assert.equal(contents[1].parts[0].thoughtSignature, "signed-call")
   assert.equal(contents[2].parts[0].functionResponse.name, "ask_user")
+})
+
+test("discovery prioritizes contextual gaps during the interview and before wrapping up", async (t) => {
+  const post = await loadChatRoute()
+  const previousKey = process.env.GEMINI_API_KEY
+  process.env.GEMINI_API_KEY = "offline-test-key"
+  t.after(() => {
+    if (previousKey === undefined) delete process.env.GEMINI_API_KEY
+    else process.env.GEMINI_API_KEY = previousKey
+  })
+
+  const booking = "אני רוצה לפתח אפליקציה לקביעת תורים לעסק שלי."
+  const bookingAnswers = [
+    "לקוחות קובעים תורים בעצמם",
+    "לא רלוונטי",
+    "לא ידוע כרגע",
+    "5000 שח",
+    "סוף חודש ינואר 2027",
+  ]
+  const bookingFollowUp = {
+    topic: "appointment_availability",
+    description: "איך נקבע אילו שעות הלקוחות יכולים להזמין?",
+  }
+  const cases = [
+    ["software", booking, bookingAnswers.slice(0, 1), bookingFollowUp],
+    ["software", booking, bookingAnswers, bookingFollowUp],
+    [
+      "renovation",
+      "מתכננים שיפוץ מטבח בדירה.",
+      ["נמשיך לגור בדירה במהלך השיפוץ"],
+      {
+        topic: "temporary_kitchen_access",
+        description: "באילו שעות צריך להשאיר גישה למטבח בזמן השיפוץ?",
+      },
+    ],
+    ["software", booking, bookingAnswers],
+  ]
+  let providerOutput
+  const fetchStub = t.mock.method(globalThis, "fetch", async () => {
+    const body = providerOutput
+    providerOutput = undefined
+    const parts = body
+      ? [{
+          functionCall: { name: "update_project_state", args: body },
+          thoughtSignature: "synthetic-signature",
+        }]
+      : [{ text: "אין לי סוגיה נוספת להציע." }]
+    return new Response(
+      "data: " + JSON.stringify({
+        candidates: [{ content: { role: "model", parts }, finishReason: "STOP" }],
+      }) + "\n\n",
+      { headers: { "content-type": "text/event-stream" } }
+    )
+  })
+
+  for (const [profile, description, answers, followUp] of cases) {
+    const intake = {
+      id: "project",
+      role: "user",
+      parts: [{ type: "text", text: description }],
+    }
+    const start = replayProjectSession([intake])
+    const issues = draftDiscoveryGaps(start.state, profile)
+    const input = { baseRevision: 0, evidence: [], items: [], issues }
+    const id = "discovery-local:issues"
+    const turns = [intake, {
+      id: "interview",
+      role: "assistant",
+      parts: [
+        {
+          type: "tool-update_project_state",
+          state: "output-available",
+          toolCallId: id,
+          input,
+          output: applyChatProposal(start, input, id),
+        },
+        ...answers.flatMap((answer, index) => [
+          { type: "step-start" },
+          {
+            type: "tool-ask_user",
+            state: "output-available",
+            toolCallId: "discovery-local:answer-" + index,
+            input: {
+              issueId: issues[index].id,
+              questions: [{ question: issues[index].description, choices: [] }],
+            },
+            output: [{ question: issues[index].description, answer }],
+          },
+        ]),
+      ],
+    }]
+    const session = replayProjectSession(turns)
+    const exhausted = answers.length === issues.length
+    if (followUp) {
+      providerOutput = {
+        baseRevision: session.state.revision,
+        evidence: [{ id: "follow-up-source", sourceIndex: 1, quote: answers[0] }],
+        items: [],
+        issues: [{
+          id: followUp.topic,
+          kind: "gap",
+          ...followUp,
+          evidenceIds: ["follow-up-source"],
+          dependsOnItemIds: [],
+        }],
+      }
+    }
+    const before = fetchStub.mock.callCount()
+    const response = await post(new Request("http://localhost/api/chat", {
+      method: "POST",
+      body: JSON.stringify({ model: GEMINI_MODEL.id, messages: turns }),
+    }))
+    assert.equal(response.status, 200)
+    const chunks = (await response.text()).split("\n")
+      .filter((line) => line.startsWith("data: {"))
+      .map((line) => JSON.parse(line.slice(6)))
+    const requests = fetchStub.mock.calls.slice(before)
+    const instructions = JSON.parse(requests[0].arguments[1].body)
+      .systemInstruction.parts[0].text
+    assert.match(instructions, new RegExp('"assessBeforeWrapUp":' + exhausted))
+    assert.match(instructions, /נקודות מוצא בלבד/)
+    assert.doesNotMatch(instructions, /"selectedIssue":/)
+    assert.equal(requests.length, followUp ? 2 : 1)
+    assert.ok(!chunks.some(({ type }) => type === "error"))
+    const questions = chunks.filter(
+      (part) => part.type === "tool-input-available" && part.toolName === "ask_user"
+    )
+    assert.deepEqual(
+      questions.map((part) => part.input.questions[0].question),
+      followUp ? [followUp.description] : []
+    )
+    const wrapUp = chunks.some(({ delta }) => delta?.includes("טרם ביררנו"))
+    assert.equal(wrapUp, !followUp)
+  }
 })

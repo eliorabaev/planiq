@@ -117,18 +117,28 @@ export async function POST(req: Request) {
     messageText(messages.find(({ role }) => role === "user"))
   )
   const topics = discoveryTopics(profile)
-  function nextIssue() {
+  function nextIssue(preferContextual = false) {
     const ranked = rankDiscoveryIssues(projectSession.state, profile)
     const last = projectSession.state.journal.findLast(
       ({ operation }) => operation.type !== "propose"
     )?.operation
-    return (
-      (last?.type === "set-issue-status" && last.status === "open"
+    const reopened =
+      last?.type === "set-issue-status" && last.status === "open"
         ? ranked.find(({ id }) => id === last.issueId)
-        : undefined) ?? ranked[0]
-    )
+        : undefined
+    if (reopened) return reopened
+
+    const first = ranked[0]
+    if (
+      preferContextual &&
+      first?.kind === "gap" &&
+      topics.some(({ topic }) => topic === first.topic)
+    ) return undefined
+    return first
   }
 
+  const initialIssue = nextIssue()
+  const assessBeforeWrapUp = !summaryRequested && !initialIssue
   const result = streamText({
     model: usesGemini
       ? createGoogle({ apiKey: geminiApiKey })(modelId)
@@ -140,7 +150,7 @@ export async function POST(req: Request) {
       }
     ),
     tools: getDiscoveryTools(projectSession),
-    prepareStep: ({ messages: stepMessages }) => ({
+    prepareStep: ({ messages: stepMessages, stepNumber }) => ({
       ...(usesGemini && {
         messages: prepareGeminiDiscoveryHistory(stepMessages),
       }),
@@ -152,7 +162,8 @@ ${JSON.stringify({
   profile,
   topics,
   summaryRequested,
-  selectedIssue: nextIssue(),
+  assessBeforeWrapUp,
+  selectedIssue: nextIssue(stepNumber === 0),
   issues: projectSession.state.issues
     .slice(-24)
     .map(({ id, topic, status, description }) => ({
@@ -359,7 +370,7 @@ ${JSON.stringify({
             controller.enqueue({
               type: "text-delta",
               id,
-              delta: "אפשר לעיין בסיכום הפרויקט או לחזור לשאלה פתוחה.",
+              delta: "אפשר לעיין בטיוטה, להוסיף פרטים או לחזור לשאלה פתוחה. ייתכן שנותרו דרישות שטרם ביררנו.",
             })
             controller.enqueue({ type: "text-end", id })
           }
