@@ -1,13 +1,62 @@
 "use client"
 
 import { useEffect, useId, useRef, useState } from "react"
-import ReactMarkdown from "react-markdown"
+import ReactMarkdown, { type Components } from "react-markdown"
+import remarkGfm from "remark-gfm"
 
 import { PROJECT_BRIEF_TITLE } from "@/lib/project-brief"
 import { Button } from "@/components/ui/button"
 import { Textarea } from "@/components/ui/textarea"
 
 const actionClassName = "h-11 rounded-lg"
+
+const previewComponents: Components = {
+  p: ({ children }) => <p dir="auto">{children}</p>,
+  table: ({ children }) => (
+    <div
+      className="typeset-scroll"
+      role="region"
+      aria-label="טבלה במסמך"
+      tabIndex={0}
+    >
+      <table>{children}</table>
+    </div>
+  ),
+  th: ({ children, style }) => (
+    <th scope="col" style={style}>
+      <bdi>{children}</bdi>
+    </th>
+  ),
+  td: ({ children, style }) => (
+    <td style={style}>
+      <bdi>{children}</bdi>
+    </td>
+  ),
+  code: ({ className, children }) => (
+    <code className={className} dir="auto">
+      {children}
+    </code>
+  ),
+  a: ({ href, children, id, title, "aria-label": label }) =>
+    href ? (
+      <a
+        id={id}
+        href={href}
+        title={title}
+        aria-label={label}
+        referrerPolicy="no-referrer"
+      >
+        <bdi>{children}</bdi>
+      </a>
+    ) : (
+      <bdi>{children}</bdi>
+    ),
+  img: ({ alt }) => <bdi>{alt}</bdi>,
+}
+
+function previewUrl(url: string) {
+  return /^(?:https?:\/\/|#)/i.test(url) ? url : ""
+}
 
 export function ProjectReview({
   source,
@@ -140,8 +189,12 @@ export function ProjectReview({
             />
           </div>
         ) : (
-          <article className="typeset typeset-docs rounded-lg border border-divider bg-card p-4 wrap-anywhere sm:p-6">
-            <ReactMarkdown skipHtml disallowedElements={["img"]}>
+          <article className="project-review-preview typeset typeset-docs rounded-lg border border-divider bg-card p-4 wrap-anywhere sm:p-6">
+            <ReactMarkdown
+              remarkPlugins={[remarkGfm]}
+              components={previewComponents}
+              urlTransform={previewUrl}
+            >
               {preview}
             </ReactMarkdown>
           </article>

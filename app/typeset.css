@@ -15,6 +15,30 @@
 }
 
 @layer components {
+  .project-review-preview .typeset-scroll {
+    max-inline-size: 100%;
+  }
+
+  .project-review-preview .typeset-scroll table {
+    inline-size: 100%;
+    min-inline-size: 30rem;
+  }
+
+  .project-review-preview :is(th, td) {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .project-review-preview :not(pre) > code {
+    unicode-bidi: isolate;
+  }
+
+  .project-review-preview pre > code {
+    direction: ltr;
+  }
+}
+
+@layer components {
   .typeset {
     font-family: var(--typeset-font-body);
     font-size: calc(var(--typeset-size) * 1.125);

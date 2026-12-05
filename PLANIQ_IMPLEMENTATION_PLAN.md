@@ -209,7 +209,7 @@ One authorized live smoke with a fictional renovation project made two requests 
 
 ### Phase 4 — Professional, source-linked requirements brief
 
-**Status** `Not Started` · **Complexity** Small · **Dependencies** Phase 3.
+**Status** `Complete` · **Complexity** Small · **Dependencies** Phase 3.
 
 **Objective** Render a concise Hebrew brief from the canonical project with appropriate sections and visible gaps.
 
@@ -227,8 +227,8 @@ One authorized live smoke with a fictional renovation project made two requests 
 
 **Technical approach** Keep a pure deterministic renderer and existing reviewer. Use concise narrative context, scope and exclusions, stakeholders where known, requirements, constraints and decisions. Escape table pipes, newlines and markup, and keep citations compact. Use installed `remark-gfm`. Sanitize or restrict links and keep excerpts text-only.
 
-- [ ] **4.1 — Render the canonical brief.** After Phase 3, update `lib/project-brief.ts` and fixtures. Expected behavior is stable IDs, ordering and evidence links across repeated renders. Verify renovation and software fixtures produce distinct sections, pending items and unknown criteria are labeled, and all open/deferred issues remain visible.
-- [ ] **4.2 — Integrate safe preview and export.** After 4.1, use the current reviewer, copy and Markdown download. Expected behavior is previews that handle mixed Hebrew/English tables, untrusted excerpts and long cells within the layout. Verify 320 px and 390 px reflow and text-only handling of raw HTML/remote images with literal input fixtures.
+- [x] **4.1 — Render the canonical brief.** After Phase 3, update `lib/project-brief.ts` and fixtures. Expected behavior is stable IDs, ordering and evidence links across repeated renders. Verify renovation and software fixtures produce distinct sections, pending items and unknown criteria are labeled, and all open/deferred issues remain visible.
+- [x] **4.2 — Integrate safe preview and export.** After 4.1, use the current reviewer, copy and Markdown download. Expected behavior is previews that handle mixed Hebrew/English tables, untrusted excerpts and long cells within the layout. Verify 320 px and 390 px reflow and text-only handling of raw HTML/remote images with literal input fixtures.
 
 **Acceptance criteria** Repeated renders of the same state and metadata are byte-identical. Required IDs, relevant topics, uncertainty and evidence are present in both preview and export. No invented metrics, priorities or dates.
 
@@ -237,6 +237,10 @@ One authorized live smoke with a fictional renovation project made two requests 
 **Risks and edge cases** Long IDs, pipe characters, blank sections, nested quotes and sensitive excerpts. Evidence detail should be opt-in in the UI and minimal in ordinary exports.
 
 **Definition of done** Representative Hebrew exports and responsive evidence are recorded, with the existing review interaction intact.
+
+**Verification record.** Phase 4.1 passed all 22 tests at handoff, including all 19 earlier regressions. Three renderer fixtures verify byte-identical canonical output, distinct Hebrew renovation and software sections, visible uncertainty and open/deferred topics, stable IDs and source locators, and literal GFM cells for pipes and untrusted content. The legacy renderer and original fixtures remain intact.
+
+Phase 4.2 passed `npm test` (23 tests, including all 19 earlier regressions), `npm run lint`, `npm run typecheck`, and `git diff --check`. Synthetic Chrome walkthroughs verified software, renovation, and organizational previews at 320, 390, and 1360 px. All showed Hebrew RTL, canonical IDs, source references, and an unresolved issue. The mobile tables scrolled within keyboard-focusable regions without widening the page. Raw HTML remained text, remote images showed alt text without making a request, and edit, approve, copy, Markdown download, and return to chat worked. The clipboard and downloaded Markdown matched byte for byte at all three widths. Production build was not rerun due to the existing Phase 3 environment blockers.
 
 ### Phase 5 — Revision-aware editing and approval
 
@@ -526,7 +530,7 @@ The research table links directly to the primary guides used for each decision. 
 - [x] Phase 1 — Reproducible baseline
 - [x] Phase 2 — Canonical state and evidence
 - [x] Phase 3 — Domain-adaptive discovery and open questions
-- [ ] Phase 4 — Professional, source-linked requirements brief
+- [x] Phase 4 — Professional, source-linked requirements brief
 - [ ] Phase 5 — Revision-aware editing and approval
 - [ ] Phase 6 — Local project history and recovery
 - [ ] Phase 7 — Request boundaries and safe demo operation

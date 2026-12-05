@@ -8,7 +8,8 @@ import { useRef, useState } from "react"
 
 import { type GatewayModel } from "@/lib/models"
 import { outstandingIssues } from "@/lib/discovery-context"
-import { buildProjectBrief } from "@/lib/project-brief"
+import { detectDiscoveryProfile } from "@/lib/domain-profiles"
+import { buildCanonicalProjectBrief } from "@/lib/project-brief"
 import {
   replayProjectSession,
   type LocalProjectDecision,
@@ -172,6 +173,18 @@ export function Chat({ models }: { models: GatewayModel[] }) {
             (part): part is Extract<typeof part, { type: "tool-ask_user" }> =>
               part.type === "tool-ask_user" && part.state === "input-available"
           )
+      : undefined
+
+  const pendingInput =
+    pendingQuestion?.state === "input-available" ? pendingQuestion.input : null
+  const pendingIssueId =
+    pendingInput && "issueId" in pendingInput ? pendingInput.issueId : undefined
+  const pendingQuestions =
+    pendingInput &&
+    !session.state.issues.some(
+      ({ id, status }) => id === pendingIssueId && status !== "invalidated"
+    )
+      ? pendingInput.questions.map(({ question }) => question)
       : undefined
 
   function retryResponse() {
@@ -356,18 +369,11 @@ export function Chat({ models }: { models: GatewayModel[] }) {
       </main>
       {review !== "unstarted" && (
         <ProjectReview
-          source={buildProjectBrief({
+          source={buildCanonicalProjectBrief({
+            state: session.state,
+            profile: detectDiscoveryProfile(description),
             description,
-            fields,
-            openQuestions: [
-              ...outstanding.map(({ description }) => description),
-              ...(pendingQuestion?.state === "input-available" &&
-              !("issueId" in pendingQuestion.input)
-                ? pendingQuestion.input.questions.map(
-                    ({ question }) => question
-                  )
-                : []),
-            ],
+            pendingQuestions,
           })}
           isOpen={isReviewOpen}
           onBack={() => {
