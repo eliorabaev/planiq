@@ -135,7 +135,7 @@ Phase 1.2 added a dependency-free `npm test` script using Node 24's test runner 
 
 ### Phase 2 — Canonical state and evidence
 
-**Status** `Not Started` · **Complexity** Medium · **Dependencies** Phase 1.
+**Status** `Complete` · **Complexity** Medium · **Dependencies** Phase 1.
 
 **Objective** Accept and replay auditable project changes with stable IDs and human-controlled transitions.
 
@@ -153,8 +153,8 @@ Phase 1.2 added a dependency-free `npm test` script using Node 24's test runner 
 
 **Technical approach** Adapt legacy transcripts to the shared reducer. Keep the existing summary/brief working through a temporary projection. Bind operations to project, revision and stable identity. Accept client data as untrusted representations of local activity. Preserve validation for legacy tool parts on restore.
 
-- [ ] **2.1 — Implement the state and evidence contract.** After Phase 1, extend `lib/project-state.ts` with item/issue schemas, deterministic validation and conversation/document evidence variants. Expected behavior is atomic rejection for missing references, wrong source/part, duplicate IDs or stale base revisions. Verify same operation replay leaves IDs and revision unchanged, and two non-overlapping facts in one answer can point to distinct verified spans.
-- [ ] **2.2 — Connect chat and human decisions.** After 2.1, wire the existing state tool, route and summary to the shared reducer, exposing simple confirm and correct actions. Expected behavior is that assistant patches propose changes, an explicit correction preserves old evidence and invalidates dependent conclusions, and old questionnaire fixtures still render. Verify unsupported replacement and a spoofed approval field cannot promote a proposal, and round-trip the legacy transcript.
+- [x] **2.1 — Implement the state and evidence contract.** After Phase 1, extend `lib/project-state.ts` with item/issue schemas, deterministic validation and conversation/document evidence variants. Expected behavior is atomic rejection for missing references, wrong source/part, duplicate IDs or stale base revisions. Verify same operation replay leaves IDs and revision unchanged, and two non-overlapping facts in one answer can point to distinct verified spans.
+- [x] **2.2 — Connect chat and human decisions.** After 2.1, wire the existing state tool, route and summary to the shared reducer, exposing simple confirm and correct actions. Expected behavior is that assistant patches propose changes, an explicit correction preserves old evidence and invalidates dependent conclusions, and old questionnaire fixtures still render. Verify unsupported replacement and a spoofed approval field cannot promote a proposal, and round-trip the legacy transcript.
 
 **Acceptance criteria** Every confirmed item traces to an allowed scoped answer or explicit human decision. Duplicate operations do not change projected state. Invalid patch batches leave the entire prior projection intact.
 
@@ -163,6 +163,12 @@ Phase 1.2 added a dependency-free `npm test` script using Node 24's test runner 
 **Risks and edge cases** Long Hebrew answers, repeated quotes, answer offsets, generic affirmative answers and same-key collisions. Guard exact-match promotion by the linked active question and item.
 
 **Definition of done** The legacy flow stays usable and state, evidence and transition fixtures pass.
+
+**Verification record.** Phase 2.1 passed all eight tests at handoff, including the four original Phase 1 regressions. The state tests cover distinct half-open UTF-16 evidence spans in one answer, source and reference validation, atomic rejection, exact operation replay, and evidence retention with transitive invalidation after correction.
+
+Phase 2.2 sends assistant proposals through the same reducer on the server and during transcript replay. Explicit summary decisions travel in a separate, validated local journal anchored to accepted tool calls. Legacy summaries still use the existing brief projection, with scoped promotion limited to the first matching single-field update after a single answered choice.
+
+Lead verification passed `npm test` (11 tests, including all four Phase 1 regressions), `npm run lint`, `npm run typecheck`, and `git diff --check`. A synthetic Chrome run against the existing local server confirmed Hebrew RTL, confirmation, correction, and retry with the same decisions in the retry request. Local route checks returned HTTP 400 for an assistant proposal spoofing confirmed status and a decision with no valid anchor. The browser intercepted chat streams. Live Gemini and production build were outside this verification pass. The Phase 1 empty Gemini continuation remains open.
 
 ### Phase 3 — Domain-adaptive discovery and open questions
 
@@ -512,7 +518,7 @@ The research table links directly to the primary guides used for each decision. 
 ## Implementation progress checklist
 
 - [x] Phase 1 — Reproducible baseline
-- [ ] Phase 2 — Canonical state and evidence
+- [x] Phase 2 — Canonical state and evidence
 - [ ] Phase 3 — Domain-adaptive discovery and open questions
 - [ ] Phase 4 — Professional, source-linked requirements brief
 - [ ] Phase 5 — Revision-aware editing and approval

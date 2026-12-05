@@ -1,6 +1,13 @@
 import { type InferUITools, type UIDataTypes, type UIMessage } from "ai"
+import { z } from "zod"
 
-import type { ProjectSession } from "@/lib/project-state"
+import {
+  chatProposalResultSchema,
+  chatProposalSchema,
+  projectUpdateResultSchema,
+  projectUpdateSchema,
+  type ProjectSession,
+} from "@/lib/project-state"
 import { askUser } from "./ask_user"
 import { githubRepo } from "./github_repo"
 import { createUpdateProjectStateTool } from "./update_project_state"
@@ -16,6 +23,13 @@ export function getDiscoveryTools(session?: ProjectSession) {
 export function getTools(modelId: string) {
   const tools = {
     ...getDiscoveryTools(),
+    update_project_state: {
+      inputSchema: z.union([chatProposalSchema, projectUpdateSchema]),
+      outputSchema: z.union([
+        chatProposalResultSchema,
+        projectUpdateResultSchema,
+      ]),
+    },
     github_repo: githubRepo,
   }
   const webSearch = getWebSearch(modelId)
@@ -29,8 +43,17 @@ export type ChatUIMessage = UIMessage<
   },
   UIDataTypes,
   InferUITools<
-    ReturnType<typeof getDiscoveryTools> & { github_repo: typeof githubRepo }
+    Omit<ReturnType<typeof getDiscoveryTools>, "update_project_state"> & {
+      github_repo: typeof githubRepo
+    }
   > & {
+    update_project_state: {
+      input:
+        z.infer<typeof chatProposalSchema> | z.infer<typeof projectUpdateSchema>
+      output:
+        | z.infer<typeof chatProposalResultSchema>
+        | z.infer<typeof projectUpdateResultSchema>
+    }
     web_search: {
       input: { query?: string }
       output: unknown

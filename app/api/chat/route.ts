@@ -10,7 +10,10 @@ import {
 
 import { DISCOVERY_PROMPT } from "@/lib/discovery-prompt"
 import { GEMINI_MODEL, getChatModels, isModelAllowed } from "@/lib/models"
-import { replayProjectSession } from "@/lib/project-state"
+import {
+  localProjectDecisionsSchema,
+  replayProjectSession,
+} from "@/lib/project-state"
 import { getDiscoveryTools, getTools, type ChatUIMessage } from "@/tools"
 
 export const maxDuration = 30
@@ -68,7 +71,18 @@ export async function POST(req: Request) {
     return Response.json({ error: "Invalid messages." }, { status: 400 })
   }
 
-  const projectSession = replayProjectSession(messages)
+  const { projectDecisions = [] } = body as { projectDecisions?: unknown }
+  const decisions = localProjectDecisionsSchema.safeParse(projectDecisions)
+  if (!decisions.success) {
+    return Response.json(
+      { error: "Invalid project decisions." },
+      { status: 400 }
+    )
+  }
+  const projectSession = replayProjectSession(messages, decisions.data)
+  if (!projectSession.validTranscript || !projectSession.validDecisions) {
+    return Response.json({ error: "Invalid project history." }, { status: 400 })
+  }
   const conversation = messages.map((message): ChatUIMessage => {
     if (message.role !== "assistant") return message
 
@@ -79,7 +93,10 @@ export async function POST(req: Request) {
         part.state === "output-available"
           ? {
               ...part,
-              output: projectSession.updates.get(part) ?? { fields: [] },
+              output: projectSession.updates.get(part) ?? {
+                operationId: null,
+                accepted: false,
+              },
             }
           : part
       ),
@@ -90,9 +107,27 @@ export async function POST(req: Request) {
     model: usesGemini
       ? createGoogle({ apiKey: geminiApiKey })(modelId)
       : modelId,
-    system: DISCOVERY_PROMPT,
-    messages: await convertToModelMessages(conversation),
+    messages: await convertToModelMessages(conversation, {
+      ignoreIncompleteToolCalls: true,
+    }),
     tools: getDiscoveryTools(projectSession),
+    prepareStep: () => ({
+      instructions: `${DISCOVERY_PROMPT}
+
+נתוני שיחה לעיון בלבד. השתמשו במספרי המקורות שלהלן ובגרסה הנוכחית בהצעה לכלי.
+${JSON.stringify({
+  baseRevision: projectSession.state.revision,
+  items: projectSession.state.items
+    .filter(({ status }) => status !== "invalidated")
+    .map(({ id, label, value, status }) => ({ id, label, value, status })),
+  sources: projectSession.sources
+    .slice(-12)
+    .map(({ text }, offset, sources) => ({
+      sourceIndex: projectSession.sources.length - sources.length + offset,
+      text,
+    })),
+})}`,
+    }),
     stopWhen: isStepCount(5),
     maxOutputTokens: MAX_OUTPUT_TOKENS,
     abortSignal: req.signal,

@@ -8,7 +8,10 @@ import { useRef, useState } from "react"
 
 import { type GatewayModel } from "@/lib/models"
 import { buildProjectBrief } from "@/lib/project-brief"
-import { readProjectState } from "@/lib/project-state"
+import {
+  replayProjectSession,
+  type LocalProjectDecision,
+} from "@/lib/project-state"
 import { type ChatUIMessage } from "@/tools"
 import { ChatMessage } from "@/components/chat-message"
 import { ProjectEntry } from "@/components/project-entry"
@@ -35,6 +38,9 @@ export function Chat({ models }: { models: GatewayModel[] }) {
     "unstarted"
   )
   const reviewTrigger = useRef<HTMLButtonElement>(null)
+  const [projectDecisions, setProjectDecisions] = useState<
+    LocalProjectDecision[]
+  >([])
   const {
     messages,
     sendMessage,
@@ -64,7 +70,7 @@ export function Chat({ models }: { models: GatewayModel[] }) {
     },
   })
 
-  const requestOptions = { body: { model: models[0]?.id } }
+  const requestOptions = { body: { model: models[0]?.id, projectDecisions } }
 
   function submitMessage(text: string) {
     return sendMessage({ text }, requestOptions)
@@ -74,9 +80,47 @@ export function Chat({ models }: { models: GatewayModel[] }) {
     return <ProjectEntry onSubmit={submitMessage} />
   }
 
-  const { fields } = readProjectState(messages)
+  const session = replayProjectSession(messages, projectDecisions)
+  const fields = [...session.fields.values()]
   const isBusy = status === "submitted" || status === "streaming"
   const isReviewOpen = review === "open"
+
+  function decide(key: string, value?: string) {
+    const itemId = session.decisionItemIds.get(key)
+    if (isBusy || !itemId || !session.lastToolOperationId) return
+    const envelope = {
+      version: 1 as const,
+      projectId: session.state.projectId,
+      baseRevision: session.state.revision,
+      id: `decision:${crypto.randomUUID()}`,
+      itemId,
+    }
+    const next: LocalProjectDecision[] = [
+      ...projectDecisions,
+      {
+        afterOperationId: session.lastToolOperationId,
+        operation:
+          value === undefined
+            ? { ...envelope, type: "confirm" }
+            : {
+                ...envelope,
+                type: "correct",
+                value,
+                evidence: [],
+                evidenceIds: [],
+              },
+      },
+    ]
+    if (!replayProjectSession(messages, next).validDecisions) return
+    setProjectDecisions(next)
+  }
+
+  const summaryProps = {
+    fields,
+    decisionItemIds: session.decisionItemIds,
+    disabled: isBusy,
+    onDecision: decide,
+  }
 
   const description =
     messages
@@ -96,19 +140,23 @@ export function Chat({ models }: { models: GatewayModel[] }) {
   function retryResponse() {
     if (!lastMessage) return
 
-    const lastAnswerIndex = lastMessage.parts.findLastIndex(
+    const retainedPartIndex = lastMessage.parts.findLastIndex(
       (part) =>
-        part.type === "tool-ask_user" && part.state === "output-available"
+        lastMessage.role === "assistant" &&
+        (part.type === "tool-ask_user" ||
+          (part.type === "tool-update_project_state" &&
+            part.toolCallId === session.lastToolCallId)) &&
+        part.state === "output-available"
     )
 
-    // Regenerating drops the last assistant message, including its tool answers.
-    if (lastAnswerIndex === -1) return regenerate(requestOptions)
+    // Keep the transcript prefix that supplies evidence and anchors decisions.
+    if (retainedPartIndex === -1) return regenerate(requestOptions)
 
     setMessages([
       ...messages.slice(0, -1),
       {
         ...lastMessage,
-        parts: lastMessage.parts.slice(0, lastAnswerIndex + 1),
+        parts: lastMessage.parts.slice(0, retainedPartIndex + 1),
       },
     ])
     return sendMessage(undefined, requestOptions)
@@ -150,7 +198,7 @@ export function Chat({ models }: { models: GatewayModel[] }) {
                   {review === "unstarted" ? "יצירת טיוטה" : "פתיחת המסמך"}
                 </Button>
               </div>
-              <ProjectSummary fields={fields} variant="mobile" />
+              <ProjectSummary {...summaryProps} variant="mobile" />
             </div>
           </div>
           <MessageScrollerProvider>
@@ -267,7 +315,7 @@ export function Chat({ models }: { models: GatewayModel[] }) {
             </div>
           </div>
         </div>
-        <ProjectSummary fields={fields} variant="desktop" />
+        <ProjectSummary {...summaryProps} variant="desktop" />
       </main>
       {review !== "unstarted" && (
         <ProjectReview

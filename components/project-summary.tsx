@@ -1,9 +1,17 @@
 import { ChevronDownIcon } from "lucide-react"
 import Image from "next/image"
+import { useState } from "react"
 
+import { Button } from "@/components/ui/button"
 import type { readProjectState } from "@/lib/project-state"
 
 type SummaryFields = ReturnType<typeof readProjectState>["fields"]
+type SummaryProps = {
+  fields: SummaryFields
+  decisionItemIds: ReadonlyMap<string, string>
+  disabled: boolean
+  onDecision: (key: string, value?: string) => void
+}
 
 const statusLabels = {
   confirmed: "אושר",
@@ -13,12 +21,9 @@ const statusLabels = {
 } satisfies Record<SummaryFields[number]["status"], string>
 
 export function ProjectSummary({
-  fields,
   variant,
-}: {
-  fields: SummaryFields
-  variant: "mobile" | "desktop"
-}) {
+  ...props
+}: SummaryProps & { variant: "mobile" | "desktop" }) {
   if (variant === "mobile") {
     return (
       <details className="group mt-2 rounded-md border border-divider bg-card lg:hidden">
@@ -35,7 +40,7 @@ export function ProjectSummary({
           tabIndex={0}
           className="max-h-[32svh] overflow-y-auto overscroll-contain border-t border-divider px-3 py-3 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
         >
-          <SummaryBody fields={fields} />
+          <SummaryBody {...props} />
         </div>
       </details>
     )
@@ -60,12 +65,18 @@ export function ProjectSummary({
         />
         הגדרת הפרויקט
       </h2>
-      <SummaryBody fields={fields} />
+      <SummaryBody {...props} />
     </aside>
   )
 }
 
-function SummaryBody({ fields }: { fields: SummaryFields }) {
+function SummaryBody({
+  fields,
+  decisionItemIds,
+  disabled,
+  onDecision,
+}: SummaryProps) {
+  const [editing, setEditing] = useState<{ key: string; value: string }>()
   if (fields.length === 0) {
     return (
       <p className="text-sm text-muted-foreground">
@@ -94,6 +105,69 @@ function SummaryBody({ fields }: { fields: SummaryFields }) {
             </dt>
             <dd className="mt-1 text-sm wrap-anywhere whitespace-pre-wrap">
               <bdi>{value}</bdi>
+              {decisionItemIds.has(key) &&
+                (editing?.key === key ? (
+                  <form
+                    className="mt-2 space-y-2"
+                    onSubmit={(event) => {
+                      event.preventDefault()
+                      if (!editing.value.trim() || disabled) return
+                      onDecision(key, editing.value.trim())
+                      setEditing(undefined)
+                    }}
+                  >
+                    <label className="block">
+                      תיקון הפרט
+                      <input
+                        dir="auto"
+                        className="mt-1 min-h-11 w-full rounded-md border border-divider bg-background px-2"
+                        value={editing.value}
+                        required
+                        maxLength={600}
+                        disabled={disabled}
+                        onChange={(event) =>
+                          setEditing({ key, value: event.target.value })
+                        }
+                      />
+                    </label>
+                    <Button
+                      type="submit"
+                      disabled={disabled || !editing.value.trim()}
+                    >
+                      שמירת תיקון
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      onClick={() => setEditing(undefined)}
+                    >
+                      ביטול
+                    </Button>
+                  </form>
+                ) : (
+                  <div className="mt-1 flex flex-wrap gap-1">
+                    {status === "proposed" && (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        aria-label={`אישור: ${label}`}
+                        disabled={disabled}
+                        onClick={() => onDecision(key)}
+                      >
+                        אישור
+                      </Button>
+                    )}
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      aria-label={`תיקון: ${label}`}
+                      disabled={disabled}
+                      onClick={() => setEditing({ key, value })}
+                    >
+                      תיקון
+                    </Button>
+                  </div>
+                ))}
             </dd>
           </div>
         ))}
