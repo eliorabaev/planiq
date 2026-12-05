@@ -15,11 +15,9 @@ A minimal chatbot template built with Next.js, the [AI SDK](https://ai-sdk.dev),
 - Web search via each provider's built-in search tool
 - Human-in-the-loop questionnaire. The model can ask clarifying questions, answered with the shadcn questionnaire component
 
-## Deploy
+## Production
 
-[![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2Fshadcn-ui%2Fchatbot-template&project-name=chatbot-template&repository-name=chatbot-template)
-
-That's it — no configuration needed. Vercel deployments authenticate to the AI Gateway automatically via OIDC, and usage runs on your team's [AI Gateway credits](https://vercel.com/docs/ai-gateway/pricing).
+The existing [PlanIQ deployment](https://planiq-taupe.vercel.app/) uses the native Vercel GitHub integration. A production build serves chat through direct Gemini 3.5 Flash-Lite and requires a server-side `GEMINI_API_KEY` from a Free Tier Google AI Studio project. A missing key makes chat unavailable. See [Phase 4A](PLANIQ_IMPLEMENTATION_PLAN.md#phase-4a--production-readiness--vercel-verification) for deployment verification and the proposed demo access limit.
 
 ## Local development
 
@@ -63,13 +61,7 @@ The model list lives in [lib/models.ts](lib/models.ts) — the first entry is th
 
 ## Security
 
-The `/api/chat` route is **public and unauthenticated** — every request spends your AI Gateway credits. That's fine for a personal demo, but before putting it in front of real traffic you should:
-
-- **Rate limit it.** Add [Vercel Firewall / WAF](https://vercel.com/docs/security/vercel-waf) rules or [`@upstash/ratelimit`](https://github.com/upstash/ratelimit-js) so a single client can't drain your credits (denial-of-wallet).
-- **Cap spend.** Set an [AI Gateway spend limit](https://vercel.com/docs/ai-gateway/observability-and-spend/budgets) as a backstop.
-- **Add auth** if the chatbot isn't meant to be public.
-
-The route already validates the request body, restricts models to [lib/models.ts](lib/models.ts), caps output tokens and step count, and aborts generation on client disconnect — but those bound a single request, not overall volume.
+The application route validates messages, restricts models, limits generation steps and output tokens, and aborts on client disconnect. Public production traffic still consumes the Gemini project's quota. The proposed [Vercel Firewall rate limit](https://vercel.com/docs/vercel-firewall/vercel-waf/rate-limiting) requires project-owner approval and verification.
 
 ## How it works
 

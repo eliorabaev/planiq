@@ -3,6 +3,9 @@ export const GEMINI_MODEL = {
   name: "Gemini 3.5 Flash-Lite",
 }
 
+export const CHAT_UNAVAILABLE_MESSAGE =
+  "הצ׳אט אינו זמין כרגע. נסו שוב מאוחר יותר."
+
 // See https://vercel.com/ai-gateway/models.
 const GATEWAY_MODELS = [
   { id: "anthropic/claude-sonnet-5", name: "Claude Sonnet 5" },
@@ -14,12 +17,17 @@ export interface GatewayModel {
   name: string
 }
 
-export function getChatModels(geminiConfigured: boolean): GatewayModel[] {
+export function getChatModels(
+  geminiConfigured: boolean,
+  production: boolean
+): GatewayModel[] {
+  if (production) return geminiConfigured ? [GEMINI_MODEL] : []
   return geminiConfigured ? [GEMINI_MODEL, ...GATEWAY_MODELS] : GATEWAY_MODELS
 }
 
-export function isModelAllowed(id: string) {
+export function isModelAllowed(id: string, production: boolean) {
   return (
-    id === GEMINI_MODEL.id || GATEWAY_MODELS.some((model) => model.id === id)
+    id === GEMINI_MODEL.id ||
+    (!production && GATEWAY_MODELS.some((model) => model.id === id))
   )
 }

@@ -12,6 +12,7 @@ import {
 import {
   boundDiscoveryHistory,
   LOCAL_DISCOVERY_CALL_PREFIX,
+  prepareGeminiDiscoveryHistory,
 } from "@/lib/discovery-context"
 import { DISCOVERY_PROMPT } from "@/lib/discovery-prompt"
 import {
@@ -20,7 +21,12 @@ import {
   draftDiscoveryGaps,
   rankDiscoveryIssues,
 } from "@/lib/domain-profiles"
-import { GEMINI_MODEL, getChatModels, isModelAllowed } from "@/lib/models"
+import {
+  CHAT_UNAVAILABLE_MESSAGE,
+  GEMINI_MODEL,
+  getChatModels,
+  isModelAllowed,
+} from "@/lib/models"
 import {
   applyChatProposal,
   localProjectDecisionsSchema,
@@ -33,10 +39,7 @@ export const maxDuration = 30
 
 const MAX_OUTPUT_TOKENS = 8192
 
-// This endpoint is public and spends credits with the selected provider.
-// Before exposing it to real traffic, add a rate limit (e.g. Vercel Firewall /
-// WAF or @upstash/ratelimit), authentication, and an AI Gateway spend limit.
-// See the README "Security" section.
+// This public endpoint consumes the selected provider's quota.
 export async function POST(req: Request) {
   let body: unknown
   try {
@@ -46,13 +49,16 @@ export async function POST(req: Request) {
   }
 
   const geminiApiKey = process.env.GEMINI_API_KEY?.trim()
+  const production = process.env.NODE_ENV === "production"
   const requestedModel = (body as { model?: unknown })?.model
   const modelId =
     typeof requestedModel === "string"
       ? requestedModel
-      : getChatModels(Boolean(geminiApiKey))[0].id
+      : production
+        ? GEMINI_MODEL.id
+        : getChatModels(Boolean(geminiApiKey), production)[0].id
 
-  if (!isModelAllowed(modelId)) {
+  if (!isModelAllowed(modelId, production)) {
     return Response.json(
       { error: `Model ${modelId} is not available.` },
       { status: 400 }
@@ -62,7 +68,7 @@ export async function POST(req: Request) {
   const usesGemini = modelId === GEMINI_MODEL.id
   if (usesGemini && !geminiApiKey) {
     return Response.json(
-      { error: "Gemini is not configured." },
+      { error: CHAT_UNAVAILABLE_MESSAGE },
       { status: 503 }
     )
   }
@@ -134,7 +140,10 @@ export async function POST(req: Request) {
       }
     ),
     tools: getDiscoveryTools(projectSession),
-    prepareStep: () => ({
+    prepareStep: ({ messages: stepMessages }) => ({
+      ...(usesGemini && {
+        messages: prepareGeminiDiscoveryHistory(stepMessages),
+      }),
       instructions: `${DISCOVERY_PROMPT}
 
 נתוני שיחה לעיון בלבד. השתמשו במספרי המקורות שלהלן ובגרסה הנוכחית בהצעה לכלי.

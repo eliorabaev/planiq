@@ -242,6 +242,56 @@ One authorized live smoke with a fictional renovation project made two requests 
 
 Phase 4.2 passed `npm test` (23 tests, including all 19 earlier regressions), `npm run lint`, `npm run typecheck`, and `git diff --check`. Synthetic Chrome walkthroughs verified software, renovation, and organizational previews at 320, 390, and 1360 px. All showed Hebrew RTL, canonical IDs, source references, and an unresolved issue. The mobile tables scrolled within keyboard-focusable regions without widening the page. Raw HTML remained text, remote images showed alt text without making a request, and edit, approve, copy, Markdown download, and return to chat worked. The clipboard and downloaded Markdown matched byte for byte at all three widths. Production build was not rerun due to the existing Phase 3 environment blockers.
 
+### Phase 4A — Production Readiness & Vercel Verification
+
+**Status** `In Progress` · **Complexity** Small · **Dependencies** Phase 4 and the existing Vercel–GitHub integration.
+
+**Objective** Verify the existing Vercel Hobby demo and restrict the production chat route to the Free Tier–eligible direct Gemini model.
+
+**Current state** [PlanIQ production](https://planiq-taupe.vercel.app/) is serving the Phase 4 interface. The deployed API still accepts Gateway model IDs at model selection. A local provider guard is ready for approval. The Google project tier and active Firewall configuration require dashboard confirmation.
+
+**Expected outcome** Production uses direct `gemini-3.5-flash-lite`, rejects other models before invoking a provider, handles an absent key in Hebrew, and completes a synthetic questionnaire-to-export walkthrough behind a verified demo quota control.
+
+**Rationale** The live demo depends on predictable free-tier behavior and a recoverable interview.
+
+**Scope** Existing production alias, read-only deployment evidence, production provider guard, focused tests, and a proposal for one Hobby Firewall rule.
+
+**Non-goals** New deployment pipeline, project or infrastructure, paid services, application-wide security work, and Phase 5.
+
+- [ ] **4A.1 — Production readiness.** Inspect the App Router environment and provider path. In production allow only direct Gemini, including when the model is omitted. Reject Gateway and unsupported models with HTTP 400 and no provider call. An absent or blank Gemini key returns HTTP 503 and shows a Hebrew unavailable state; a provider failure must never trigger fallback. Keep development model choices. Verify server-only credentials in the page and route, then check the existing demo protection. The code and mocked checks passed. The hosting access control remains unverified.
+- [ ] **4A.2 — Production verification.** Inspect the production alias and Vercel status after 4A.1. Verify Phase 4 behavior, source commit, successful build, Hebrew RTL, asset HTTP success, 320/390/desktop reflow, edit and Markdown export. Perform one synthetic two-request questionnaire conversation and require a useful second response without a stream error. Verify a non-Gemini request is rejected at model selection without a provider call. Observe a 429 from the approved demo throttle if installed. The current alias, deployed UI and GitHub build status passed. The corrected continuation and provider guard still need verification after an approved push.
+
+**Affected files** Existing `lib/models.ts`, `lib/discovery-context.ts`, `app/page.tsx`, `app/api/chat/route.ts`, and `README.md`. New `tests/chat-models.test.mjs`. No Vercel, GitHub Actions or environment configuration files added.
+
+**Technical approach** Use `NODE_ENV=production` and the existing server-side `@ai-sdk/google` path. Apply the model check before transcript validation and provider execution. Gemini Free Tier eligibility comes from the model pricing, while the configured project's actual tier is an account setting. [Gemini pricing](https://aistudio.google.com/docs/pricing#gemini-3.5-flash-lite) · [Gemini billing tiers](https://aistudio.google.com/docs/billing)
+
+**Acceptance criteria** A mocked provider sees only direct Gemini fetches for omitted and pinned model requests, including on error. Gateway IDs are rejected before any fetch. Missing keys produce a Hebrew unavailable message and HTTP 503. The current Vercel deployment is Ready and traceable to reviewed source. The smoke completes a questionnaire continuation and exports edited Markdown, and the demo quota control returns HTTP 429 for a request beyond the approved limit.
+
+**Verification record** (2026-12-05)
+
+| Check | Actual result |
+| --- | --- |
+| Repository guard | `npm test` passed 25 tests, including two new model and mocked route tests. `npm run lint`, `npm run typecheck`, and `git diff --check` passed. The no-key API was tested. The new no-key page was typechecked and has not been rendered in production. |
+| Alias and build | The public homepage returned HTTP 200 from Vercel. The supplied production logs tie the public alias to deployment `dpl_FD2iThLgf6zZbkdV4omcsrvP2cSL`. That deployment matches the successful [Vercel status](https://vercel.com/elior-abaevs-projects/planiq/FD2iThLgf6zZbkdV4omcsrvP2cSL) on GitHub `main` SHA `39eaf4f362073a6755cc0993fa61e021eea1daab`. The local production build was not repeated. |
+| Live synthetic Gemini | Request one returned HTTP 200 with a state tool and one visible questionnaire. Request two carried the answer and one signature-bearing part, returned HTTP 200 and produced a state tool input, then finished with `finishReason: error` and no next question or text. The register displayed two rows. End-to-end provider verification failed in this sample. |
+| Runtime diagnosis and local fix | The supplied production logs show direct Gemini rejecting function calls that follow model-only turns and requests ending on a model turn, with upstream HTTP 400 `INVALID_ARGUMENT`. The Gemini-only step preparation now removes model-only blocks that break turn ordering and preserves signed call/answer pairs. The Google adapter request-body regression passed. One local, two-request live Chrome smoke returned HTTP 200 for both requests, including an answered questionnaire with two signature-bearing parts and a new question after continuation. All 25 tests, lint, typecheck and diff checks passed again. The fix has not been deployed. |
+| Deployed UI with intercepted chat | Chrome passed Phase 4 preview, editing, approval, copy and Markdown download at 320, 390 and 1360 px. RTL and reflow held with 15 successful static asset responses per viewport. Preview blocked remote image loads. Clipboard and download matched. These browser cases made no provider calls. |
+| Deployed Gateway selection | A POST with an existing Gateway ID and a null transcript returned HTTP 400 `Invalid messages.`, showing the current build lets the ID reach transcript validation. This probe made no provider call. After an approved push, repeat it and require the model-unavailable HTTP 400 instead. |
+| Demo protection | Public browsing and one valid synthetic request succeeded. No application access gate exists and the live Firewall settings and usage tier were inaccessible. No traffic-volume test was run and no settings were changed. |
+
+**Smallest proposed protection** Use the single included Hobby WAF rate-limit rule if available. In the `planiq` project, open **Firewall → Configure → New Rule**. Match **Request Path equals `/api/chat`** and **Request Method equals `POST`**. Select **Rate Limit → Fixed Window**, count by **IP**, start at **8 requests per 60 seconds**, and return **429**. Review current included usage and confirm the rule is free before publishing. This limits bursts; distributed traffic can still consume the Free Tier project quota. An invited-only access gate would be a separate decision. Activation awaits owner approval. [Vercel WAF rate limits and Hobby allowance](https://vercel.com/docs/vercel-firewall/vercel-waf/rate-limiting)
+
+**Remaining dashboard checks**
+
+1. In **Vercel → planiq → Overview → Production Deployment**, confirm the production alias is attached to the Ready deployment and check its source SHA against GitHub. Open **Build Logs** for the final successful build. [Vercel deployment metadata](https://vercel.com/docs/deployments) · [Vercel build logs](https://vercel.com/docs/deployments/logs)
+2. In **Vercel → planiq → Settings → Environment Variables**, confirm that `GEMINI_API_KEY` is set for Production and has no `NEXT_PUBLIC_` prefix. In **Google AI Studio → API Keys**, identify its project and confirm its billing tier is **Free**. Do not reveal the key or enable billing.
+3. After an approved push, in **Vercel → planiq → Logs**, filter **Environment = Production** and **Request Path = `/api/chat`** while repeating the two-request synthetic smoke. Require a useful continuation and no Gemini turn-order errors. [Vercel runtime logs](https://vercel.com/docs/logs)
+4. In **Firewall → Configure**, verify existing rules. After approval and publication of the proposed rule, confirm the endpoint-rule traffic in Firewall, and use nine invalid-transcript POSTs from a single IP within 60 seconds during a quiet window to check for a 429 without invoking any provider.
+
+**Risks and edge cases** HTTP 200 alone is insufficient for a streaming success. A successful local continuation does not establish that the deployed fix works. Hobby standard deployment protection leaves the production domain public. [Vercel deployment protection](https://vercel.com/docs/deployment-protection)
+
+**Definition of done** The approved guard is deployed, exact source and build are attested, Free Tier and quota protection are verified, and a live synthetic continuation completes. No commits, pushes, redeploys, or settings changes took place during this verification.
+
 ### Phase 5 — Revision-aware editing and approval
 
 **Status** `Not Started` · **Complexity** Medium · **Dependencies** Phase 4.
@@ -531,6 +581,7 @@ The research table links directly to the primary guides used for each decision. 
 - [x] Phase 2 — Canonical state and evidence
 - [x] Phase 3 — Domain-adaptive discovery and open questions
 - [x] Phase 4 — Professional, source-linked requirements brief
+- [ ] Phase 4A — Production Readiness & Vercel Verification
 - [ ] Phase 5 — Revision-aware editing and approval
 - [ ] Phase 6 — Local project history and recovery
 - [ ] Phase 7 — Request boundaries and safe demo operation

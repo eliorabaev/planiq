@@ -1,9 +1,36 @@
+import type { ModelMessage } from "ai"
 import type { ChatUIMessage } from "@/tools"
 import type { ProjectSession } from "./project-state"
 
 const MAX_HISTORY_CHARS = 32_000
 const MAX_HISTORY_GROUPS = 14
 export const LOCAL_DISCOVERY_CALL_PREFIX = "discovery-local:"
+
+export function prepareGeminiDiscoveryHistory(messages: readonly ModelMessage[]) {
+  const history: ModelMessage[] = []
+  for (const message of messages) {
+    if (message.role === "assistant" && Array.isArray(message.content)) {
+      const hasCall = message.content.some(({ type }) => type === "tool-call")
+      if (hasCall) {
+        // Stream steps can replay separate model-only blocks before a tool call.
+        // Gemini needs that call to follow user input or a tool result.
+        while (history.at(-1)?.role === "assistant") history.pop()
+      }
+    }
+    history.push(message)
+  }
+  // Reopening an issue or retrying can leave an unanswered model-only tail.
+  while (history.at(-1)?.role === "assistant") history.pop()
+  if (history[0]?.role !== "user") {
+    // A bounded history can retain a signed call and its result after pruning the
+    // original user turn. Give the retained pair a valid starting turn.
+    history.unshift({
+      role: "user",
+      content: "המשיכו את אפיון הפרויקט לפי ההקשר הזמין.",
+    })
+  }
+  return history
+}
 
 export function boundDiscoveryHistory(
   messages: readonly ChatUIMessage[],
