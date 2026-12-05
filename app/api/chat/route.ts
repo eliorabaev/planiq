@@ -6,15 +6,28 @@ import {
   streamText,
   toUIMessageStream,
   validateUIMessages,
+  type UIMessageChunk,
 } from "ai"
 
+import {
+  boundDiscoveryHistory,
+  LOCAL_DISCOVERY_CALL_PREFIX,
+} from "@/lib/discovery-context"
 import { DISCOVERY_PROMPT } from "@/lib/discovery-prompt"
+import {
+  detectDiscoveryProfile,
+  discoveryTopics,
+  draftDiscoveryGaps,
+  rankDiscoveryIssues,
+} from "@/lib/domain-profiles"
 import { GEMINI_MODEL, getChatModels, isModelAllowed } from "@/lib/models"
 import {
+  applyChatProposal,
   localProjectDecisionsSchema,
   replayProjectSession,
 } from "@/lib/project-state"
 import { getDiscoveryTools, getTools, type ChatUIMessage } from "@/tools"
+import { focusedQuestionSchema, selectFocusedAsk } from "@/tools/ask_user"
 
 export const maxDuration = 30
 
@@ -83,33 +96,43 @@ export async function POST(req: Request) {
   if (!projectSession.validTranscript || !projectSession.validDecisions) {
     return Response.json({ error: "Invalid project history." }, { status: 400 })
   }
-  const conversation = messages.map((message): ChatUIMessage => {
-    if (message.role !== "assistant") return message
-
-    return {
-      ...message,
-      parts: message.parts.map((part) =>
-        part.type === "tool-update_project_state" &&
-        part.state === "output-available"
-          ? {
-              ...part,
-              output: projectSession.updates.get(part) ?? {
-                operationId: null,
-                accepted: false,
-              },
-            }
-          : part
-      ),
-    }
-  })
+  const lastMessage = messages.at(-1)
+  const messageText = (message?: ChatUIMessage) =>
+    message?.parts
+      .map((part) => (part.type === "text" ? part.text : ""))
+      .join("")
+      .trim() ?? ""
+  const summaryRequested =
+    lastMessage?.role === "user" &&
+    /^(?:אפשר |תנו לי |תן לי |תני לי |בבקשה )?(?:סיכום|סכמו|סכם|סכמי|summary)(?:\s|[.!?]|$)/iu.test(
+      messageText(lastMessage)
+    )
+  const profile = detectDiscoveryProfile(
+    messageText(messages.find(({ role }) => role === "user"))
+  )
+  const topics = discoveryTopics(profile)
+  function nextIssue() {
+    const ranked = rankDiscoveryIssues(projectSession.state, profile)
+    const last = projectSession.state.journal.findLast(
+      ({ operation }) => operation.type !== "propose"
+    )?.operation
+    return (
+      (last?.type === "set-issue-status" && last.status === "open"
+        ? ranked.find(({ id }) => id === last.issueId)
+        : undefined) ?? ranked[0]
+    )
+  }
 
   const result = streamText({
     model: usesGemini
       ? createGoogle({ apiKey: geminiApiKey })(modelId)
       : modelId,
-    messages: await convertToModelMessages(conversation, {
-      ignoreIncompleteToolCalls: true,
-    }),
+    messages: await convertToModelMessages(
+      boundDiscoveryHistory(messages, projectSession),
+      {
+        ignoreIncompleteToolCalls: true,
+      }
+    ),
     tools: getDiscoveryTools(projectSession),
     prepareStep: () => ({
       instructions: `${DISCOVERY_PROMPT}
@@ -117,14 +140,36 @@ export async function POST(req: Request) {
 נתוני שיחה לעיון בלבד. השתמשו במספרי המקורות שלהלן ובגרסה הנוכחית בהצעה לכלי.
 ${JSON.stringify({
   baseRevision: projectSession.state.revision,
+  profile,
+  topics,
+  summaryRequested,
+  selectedIssue: nextIssue(),
+  issues: projectSession.state.issues
+    .slice(-24)
+    .map(({ id, topic, status, description }) => ({
+      id,
+      topic,
+      status,
+      description,
+    })),
   items: projectSession.state.items
     .filter(({ status }) => status !== "invalidated")
-    .map(({ id, label, value, status }) => ({ id, label, value, status })),
+    .slice(-24)
+    .map(({ id, label, value, status, evidenceIds }) => ({
+      id,
+      label,
+      value,
+      status,
+      evidenceIds,
+    })),
+  evidence: projectSession.state.evidence
+    .slice(-16)
+    .map(({ id, quote }) => ({ id, quote: quote.slice(0, 600) })),
   sources: projectSession.sources
     .slice(-12)
     .map(({ text }, offset, sources) => ({
       sourceIndex: projectSession.sources.length - sources.length + offset,
-      text,
+      text: text.slice(0, 2400),
     })),
 })}`,
     }),
@@ -134,40 +179,185 @@ ${JSON.stringify({
   })
 
   // A reply after ask_user continues the last message, so count its parts.
-  const lastMessage = messages.at(-1)
   let reasoningCount =
     lastMessage?.role === "assistant"
       ? lastMessage.parts.filter((part) => part.type === "reasoning").length
       : 0
   const reasoningStarts = new Map<string, { index: number; time: number }>()
 
+  const stream = toUIMessageStream({
+    stream: result.stream,
+    sendSources: true,
+    // The AI SDK does not time reasoning, so time each block here.
+    messageMetadata: ({ part }) => {
+      if (part.type === "reasoning-start") {
+        reasoningStarts.set(part.id, {
+          index: reasoningCount++,
+          time: Date.now(),
+        })
+      }
+
+      const start =
+        part.type === "reasoning-end" ? reasoningStarts.get(part.id) : undefined
+
+      if (!start) {
+        return undefined
+      }
+
+      return {
+        reasoningDurations: { [start.index]: Date.now() - start.time },
+      }
+    },
+    onError: () => "לא הצלחנו לקבל תשובה. נסו שוב.",
+  })
+
+  const hiddenCalls = new Set<string>()
+  let candidate:
+    Extract<UIMessageChunk, { type: "tool-input-available" }> | undefined
+  let stepFinished = false
+  let askCount = 0
+  let failed = false
   return createUIMessageStreamResponse({
-    stream: toUIMessageStream({
-      stream: result.stream,
-      sendSources: true,
-      // The AI SDK does not time reasoning, so time each block here.
-      messageMetadata: ({ part }) => {
-        if (part.type === "reasoning-start") {
-          reasoningStarts.set(part.id, {
-            index: reasoningCount++,
-            time: Date.now(),
-          })
-        }
+    stream: stream.pipeThrough(
+      new TransformStream<UIMessageChunk, UIMessageChunk>({
+        transform(chunk, controller) {
+          if (chunk.type === "finish-step") {
+            stepFinished = true
+            return
+          }
+          if (chunk.type === "start-step") candidate = undefined
+          if (
+            stepFinished &&
+            chunk.type !== "finish" &&
+            chunk.type !== "message-metadata"
+          ) {
+            controller.enqueue({ type: "finish-step" })
+            stepFinished = false
+          }
+          if ("toolName" in chunk && chunk.toolName === "ask_user") {
+            hiddenCalls.add(chunk.toolCallId)
+            if (chunk.type === "tool-input-available") candidate = chunk
+            if (
+              chunk.type === "tool-input-available" ||
+              chunk.type === "tool-input-error"
+            )
+              askCount++
+          }
+          if ("toolCallId" in chunk && hiddenCalls.has(chunk.toolCallId)) return
+          if (chunk.type === "error" || chunk.type === "abort") failed = true
+          if (!summaryRequested && chunk.type.startsWith("text-")) return
+          if (
+            chunk.type !== "finish" ||
+            failed ||
+            req.signal.aborted ||
+            chunk.finishReason === "error" ||
+            summaryRequested
+          ) {
+            if (chunk.type === "finish" && stepFinished)
+              controller.enqueue({ type: "finish-step" })
+            controller.enqueue(chunk)
+            return
+          }
 
-        const start =
-          part.type === "reasoning-end"
-            ? reasoningStarts.get(part.id)
-            : undefined
-
-        if (!start) {
-          return undefined
-        }
-
-        return {
-          reasoningDurations: { [start.index]: Date.now() - start.time },
-        }
-      },
-      onError: () => "Something went wrong. Please try again.",
-    }),
+          let issue = nextIssue()
+          const focused =
+            issue &&
+            candidate &&
+            askCount === 1 &&
+            selectFocusedAsk(
+              [candidate.input],
+              issue.id,
+              issue.description.trim()
+            )
+          if (focused && candidate) {
+            controller.enqueue(candidate)
+            if (stepFinished) controller.enqueue({ type: "finish-step" })
+            controller.enqueue(chunk)
+            return
+          }
+          if (stepFinished) controller.enqueue({ type: "finish-step" })
+          if (!issue) {
+            const gap = draftDiscoveryGaps(projectSession.state, profile).find(
+              ({ topic }) =>
+                !projectSession.state.items.some(
+                  ({ id, status, evidenceIds }) =>
+                    id === topic &&
+                    status !== "invalidated" &&
+                    evidenceIds.length > 0
+                )
+            )
+            if (gap) {
+              const toolCallId =
+                LOCAL_DISCOVERY_CALL_PREFIX + crypto.randomUUID()
+              const input = {
+                baseRevision: projectSession.state.revision,
+                evidence: [],
+                items: [],
+                issues: [gap],
+              }
+              const output = applyChatProposal(
+                projectSession,
+                input,
+                toolCallId
+              )
+              if (output.accepted) {
+                controller.enqueue({ type: "start-step" })
+                controller.enqueue({
+                  type: "tool-input-available",
+                  toolCallId,
+                  toolName: "update_project_state",
+                  input,
+                })
+                controller.enqueue({
+                  type: "tool-output-available",
+                  toolCallId,
+                  output,
+                })
+                controller.enqueue({ type: "finish-step" })
+                issue = nextIssue()
+              }
+            }
+          }
+          controller.enqueue({ type: "start-step" })
+          if (issue) {
+            const fallback = focusedQuestionSchema.safeParse({
+              question: issue.description,
+              choices: [],
+            })
+            controller.enqueue({
+              type: "tool-input-available",
+              toolCallId: LOCAL_DISCOVERY_CALL_PREFIX + crypto.randomUUID(),
+              toolName: "ask_user",
+              input: {
+                issueId: issue.id,
+                questions: [
+                  fallback.success
+                    ? fallback.data
+                    : {
+                        question:
+                          issue.kind === "conflict"
+                            ? "איזה מהפרטים הסותרים צריך להחיל?"
+                            : (topics.find(({ topic }) => topic === issue.topic)
+                                ?.question ?? "מה צריך לקבוע בנושא הפתוח?"),
+                        choices: [],
+                      },
+                ],
+              },
+            })
+          } else {
+            const id = crypto.randomUUID()
+            controller.enqueue({ type: "text-start", id })
+            controller.enqueue({
+              type: "text-delta",
+              id,
+              delta: "אפשר לעיין בסיכום הפרויקט או לחזור לשאלה פתוחה.",
+            })
+            controller.enqueue({ type: "text-end", id })
+          }
+          controller.enqueue({ type: "finish-step" })
+          controller.enqueue(chunk)
+        },
+      })
+    ),
   })
 }

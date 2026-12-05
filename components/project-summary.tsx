@@ -3,14 +3,30 @@ import Image from "next/image"
 import { useState } from "react"
 
 import { Button } from "@/components/ui/button"
-import type { readProjectState } from "@/lib/project-state"
+import type { ProjectIssue, readProjectState } from "@/lib/project-state"
 
 type SummaryFields = ReturnType<typeof readProjectState>["fields"]
 type SummaryProps = {
   fields: SummaryFields
+  issues: readonly ProjectIssue[]
+  outstandingCount: number
+  onReopen: (id: string) => void
   decisionItemIds: ReadonlyMap<string, string>
   disabled: boolean
   onDecision: (key: string, value?: string) => void
+}
+
+const issueStatusLabels = {
+  open: "פתוח",
+  unknown: "לא ידוע כרגע",
+  deferred: "נדחה להמשך",
+  answered: "נענה",
+  not_applicable: "לא רלוונטי",
+  invalidated: "לא בתוקף",
+}
+
+function issueCountLabel(count: number) {
+  return count === 1 ? "נושא פתוח אחד" : `${count} נושאים פתוחים`
 }
 
 const statusLabels = {
@@ -28,7 +44,7 @@ export function ProjectSummary({
     return (
       <details className="group mt-2 rounded-md border border-divider bg-card lg:hidden">
         <summary className="flex min-h-11 cursor-pointer list-none items-center justify-between gap-2 rounded-md px-3 py-2 text-sm font-semibold outline-offset-2 focus-visible:outline-2 focus-visible:outline-ring [&::-webkit-details-marker]:hidden">
-          הצגת סיכום הפרויקט
+          <span>סיכום הפרויקט · {issueCountLabel(props.outstandingCount)}</span>
           <ChevronDownIcon
             aria-hidden="true"
             className="size-4 shrink-0 group-open:rotate-180"
@@ -72,12 +88,15 @@ export function ProjectSummary({
 
 function SummaryBody({
   fields,
+  issues,
+  outstandingCount,
+  onReopen,
   decisionItemIds,
   disabled,
   onDecision,
 }: SummaryProps) {
   const [editing, setEditing] = useState<{ key: string; value: string }>()
-  if (fields.length === 0) {
+  if (fields.length === 0 && issues.length === 0) {
     return (
       <p className="text-sm text-muted-foreground">
         פרטי הפרויקט יופיעו כאן במהלך השיחה.
@@ -85,14 +104,38 @@ function SummaryBody({
     )
   }
 
-  const openCount = fields.filter(({ status }) => status === "open").length
-
   return (
     <>
-      {openCount > 0 && (
-        <p className="mb-2 text-sm font-semibold text-brand-red-dark">
-          {openCount === 1 ? "נושא פתוח אחד" : `${openCount} נושאים פתוחים`}
-        </p>
+      {issues.length > 0 && (
+        <section className="mb-3">
+          <h3 className="mb-2 text-sm font-semibold text-brand-red-dark">
+            {issueCountLabel(outstandingCount)}
+          </h3>
+          <ul className="divide-y divide-divider">
+            {issues.map(({ id, description, status, answer }) => (
+              <li key={id} className="min-w-0 py-2 text-sm wrap-anywhere">
+                <span dir="auto">{description}</span>
+                {answer && <p dir="auto">{answer.value}</p>}
+                <div className="flex flex-wrap items-center gap-x-2">
+                  <span className="text-muted-foreground">
+                    {issueStatusLabels[status]}
+                  </span>
+                  {status !== "open" && status !== "invalidated" && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      className="min-h-11"
+                      disabled={disabled}
+                      onClick={() => onReopen(id)}
+                    >
+                      לחזור לשאלה
+                    </Button>
+                  )}
+                </div>
+              </li>
+            ))}
+          </ul>
+        </section>
       )}
       <dl className="divide-y divide-divider border-y border-divider">
         {fields.map(({ key, label, status, value }) => (

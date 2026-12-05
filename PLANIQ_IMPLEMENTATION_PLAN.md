@@ -172,7 +172,7 @@ Lead verification passed `npm test` (11 tests, including all four Phase 1 regres
 
 ### Phase 3 — Domain-adaptive discovery and open questions
 
-**Status** `Not Started` · **Complexity** Medium · **Dependencies** Phase 2.
+**Status** `Complete` · **Complexity** Medium · **Dependencies** Phase 2.
 
 **Objective** Select one relevant clarification from a visible, actionable register.
 
@@ -190,8 +190,8 @@ Lead verification passed `npm test` (11 tests, including all four Phase 1 regres
 
 **Technical approach** Use compact curated software, construction, organization, event and generic topics with bounded contextual additions. Surface blocking conflicts first, then scope and acceptance. Preserve complete tool groups in the limited history. Prefer one visible question, either selected free text or one questionnaire. Keep the existing three-choice format where meaningful, and keep older multi-question parts readable.
 
-- [ ] **3.1 — Add profiles, conflict handling and selection.** After Phase 2, use domain topics and shared issue types to create/resolve gaps, rank eligible issues, and suppress already answered or deferred issues until an explicit reopen or material conflict. Expected behavior is no question repeats for a settled topic and two linked sources for a conflict when available. Verify fixed Hebrew inputs select distinct topic sets, preserve corrections and defer without closing.
-- [ ] **3.2 — Integrate interview and question register.** After 3.1, wire chat/prompt, bounded context, `ask_user` and responsive summary. Validate one newly issued question per turn at the boundary, use a safe fallback for malformed output, and keep free text, unknown, N/A, deferral and resume actions. Expected behavior is a visible count of real outstanding issues, with optional brief impact rationale and one next question. Verify at desktop and mobile widths, with an older tool turn plus a new continuation.
+- [x] **3.1 — Add profiles, conflict handling and selection.** After Phase 2, use domain topics and shared issue types to create/resolve gaps, rank eligible issues, and suppress already answered or deferred issues until an explicit reopen or material conflict. Expected behavior is no question repeats for a settled topic and two linked sources for a conflict when available. Verify fixed Hebrew inputs select distinct topic sets, preserve corrections and defer without closing.
+- [x] **3.2 — Integrate interview and question register.** After 3.1, wire chat/prompt, bounded context, `ask_user` and responsive summary. Validate one newly issued question per turn at the boundary, use a safe fallback for malformed output, and keep free text, unknown, N/A, deferral and resume actions. Expected behavior is a visible count of real outstanding issues, with optional brief impact rationale and one next question. Verify at desktop and mobile widths, with an older tool turn plus a new continuation.
 
 **Acceptance criteria** No new multi-question tool requests. Fixtures cover answered, unknown, deferred, reopened and N/A states. One resolved issue cannot be newly selected without a recorded reopen. Document and source evidence remain accessible when model history is pruned.
 
@@ -200,6 +200,12 @@ Lead verification passed `npm test` (11 tests, including all four Phase 1 regres
 **Risks and edge cases** Ambiguous domain, unanswered blocking issue, stale context after correction, and clipped tool results. Reveal short rationale instead of exposing internal reasoning.
 
 **Definition of done** Three domain transcripts and one retry/deferral path demonstrate the stated behavior.
+
+**Verification record.** Phase 3.1 passed 15 offline tests at handoff, including all 11 existing regressions. The new fixtures cover distinct Hebrew renovation, software, and organizational topics, plus event, generic, and mixed fallback. They also cover known, unknown, N/A, deferred and reopened questions, and a mixed-domain correction with two linked conflict sources.
+
+Phase 3.2 passed `npm test` (19 tests including all 11 existing regressions), `npm run lint`, `npm run typecheck`, and `git diff --check`. The integration fixtures cover malformed or duplicate question proposals, replay and outstanding counts, conflict citations, and an older multi-question tool group with Gemini metadata surviving pruning. Synthetic Chrome walkthroughs rendered one RTL question for renovation, software, and organizational projects at 390 and 1360 px. They exercised free-text continuation and mobile deferral, retry, and explicit reopen.
+
+One authorized live smoke with a fictional renovation project made two requests to `gemini-3.5-flash-lite`. Both returned HTTP 200 with one visible question and no stream errors. The second request contained the answered questionnaire and two signature-bearing parts. The second stream contained state-tool updates and a next question, so the Phase 1 empty-continuation observation did not recur in this sample. The final conflict citation change was verified offline. Production build verification remains blocked. Turbopack hit a sandbox port-binding restriction and the webpack fallback failed while parsing TypeScript's `--showConfig` output.
 
 ### Phase 4 — Professional, source-linked requirements brief
 
@@ -519,7 +525,7 @@ The research table links directly to the primary guides used for each decision. 
 
 - [x] Phase 1 — Reproducible baseline
 - [x] Phase 2 — Canonical state and evidence
-- [ ] Phase 3 — Domain-adaptive discovery and open questions
+- [x] Phase 3 — Domain-adaptive discovery and open questions
 - [ ] Phase 4 — Professional, source-linked requirements brief
 - [ ] Phase 5 — Revision-aware editing and approval
 - [ ] Phase 6 — Local project history and recovery

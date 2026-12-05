@@ -8,14 +8,14 @@ import {
   projectUpdateSchema,
   type ProjectSession,
 } from "@/lib/project-state"
-import { askUser } from "./ask_user"
+import { askFocusedQuestion, askUser } from "./ask_user"
 import { githubRepo } from "./github_repo"
 import { createUpdateProjectStateTool } from "./update_project_state"
 import { getWebSearch } from "./web_search"
 
 export function getDiscoveryTools(session?: ProjectSession) {
   return {
-    ask_user: askUser,
+    ask_user: askFocusedQuestion,
     update_project_state: createUpdateProjectStateTool(session),
   }
 }
@@ -23,6 +23,7 @@ export function getDiscoveryTools(session?: ProjectSession) {
 export function getTools(modelId: string) {
   const tools = {
     ...getDiscoveryTools(),
+    ask_user: askUser,
     update_project_state: {
       inputSchema: z.union([chatProposalSchema, projectUpdateSchema]),
       outputSchema: z.union([
@@ -42,11 +43,10 @@ export type ChatUIMessage = UIMessage<
     reasoningDurations?: Record<number, number>
   },
   UIDataTypes,
-  InferUITools<
-    Omit<ReturnType<typeof getDiscoveryTools>, "update_project_state"> & {
-      github_repo: typeof githubRepo
-    }
-  > & {
+  InferUITools<{
+    ask_user: typeof askUser
+    github_repo: typeof githubRepo
+  }> & {
     update_project_state: {
       input:
         z.infer<typeof chatProposalSchema> | z.infer<typeof projectUpdateSchema>

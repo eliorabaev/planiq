@@ -122,7 +122,16 @@ export const projectItemSchema = itemDraft.extend({
   decisionOperationId: stableId.optional(),
 })
 export const projectIssueSchema = issueDraft.extend({
-  status: z.enum(["open", "invalidated"]),
+  status: z.enum([
+    "open",
+    "answered",
+    "unknown",
+    "deferred",
+    "not_applicable",
+    "invalidated",
+  ]),
+  decisionOperationId: stableId.optional(),
+  answer: z.object({ value: textValue, evidenceIds }).optional(),
 })
 
 const operationEnvelope = {
@@ -156,12 +165,38 @@ export const humanProjectOperationSchema = z.discriminatedUnion("type", [
     evidence: z.array(projectEvidenceSchema).max(32),
     evidenceIds,
   }),
+  z.strictObject({
+    ...operationEnvelope,
+    type: z.literal("answer-issue"),
+    issueId: stableId,
+    value: textValue,
+    evidence: z.array(projectEvidenceSchema).max(32),
+    evidenceIds,
+  }),
+  z.strictObject({
+    ...operationEnvelope,
+    type: z.literal("set-issue-status"),
+    issueId: stableId,
+    status: z.enum(["unknown", "deferred", "not_applicable", "open"]),
+    evidence: z.array(projectEvidenceSchema).max(1).optional(),
+  }),
 ])
 
 type AssistantProjectOperation = z.infer<typeof assistantProjectOperationSchema>
 type HumanProjectOperation = z.infer<typeof humanProjectOperationSchema>
 type ProjectItem = z.infer<typeof projectItemSchema>
-type ProjectIssue = z.infer<typeof projectIssueSchema>
+export type ProjectIssueDraft = z.infer<typeof issueDraft>
+export type ProjectIssue = z.infer<typeof projectIssueSchema>
+
+// Legacy replay linked evidence to open fields only for explicit unknowns.
+function isLegacyUnknownIssue(issue: ProjectIssue) {
+  return (
+    issue.id.startsWith("legacy:") &&
+    issue.status === "open" &&
+    issue.evidenceIds.length > 0 &&
+    !issue.decisionOperationId
+  )
+}
 
 export type ProjectJournalEntry =
   | { authority: "assistant"; operation: AssistantProjectOperation }
@@ -235,7 +270,9 @@ function applyCanonicalOperation(
 
   const evidence = [...state.evidence]
   const knownEvidence = new Set(evidence.map(({ id }) => id))
-  for (const input of "evidence" in operation ? operation.evidence : []) {
+  for (const input of "evidence" in operation
+    ? (operation.evidence ?? [])
+    : []) {
     if (knownEvidence.has(input.id)) return reject("duplicate-id")
     const verified = verifyEvidence(input, context.sources)
     if (!verified) return reject("invalid-evidence")
@@ -284,11 +321,79 @@ function applyCanonicalOperation(
     ]
     issues = [
       ...issues,
-      ...operation.issues.map((issue): ProjectIssue => ({
-        ...issue,
-        status: "open",
-      })),
+      ...operation.issues.map((issue): ProjectIssue => {
+        const claims =
+          issue.kind === "conflict"
+            ? issue.dependsOnItemIds.map(
+                (id) => items.find((item) => item.id === id)?.evidenceIds ?? []
+              )
+            : []
+        const [left, right] = claims
+        let pair: string[] = []
+        if (left?.length && right?.length) {
+          const addresses = new Map(
+            evidence.map((entry) => [
+              entry.id,
+              JSON.stringify(sourceAddress(entry)),
+            ])
+          )
+          pair = left.flatMap((id) =>
+            right
+              .filter((other) => addresses.get(id) !== addresses.get(other))
+              .map((other) => [id, other])
+          )[0] ?? [left[0], right[0]]
+        }
+        return {
+          ...issue,
+          status: "open",
+          evidenceIds: [
+            ...new Set([...pair, ...issue.evidenceIds, ...claims.flat()]),
+          ].slice(0, 32),
+        }
+      }),
     ]
+  } else if ("issueId" in operation) {
+    const issue = issues.find(({ id }) => id === operation.issueId)
+    if (!issue) return reject("missing-reference")
+    const status =
+      operation.type === "answer-issue" ? "answered" : operation.status
+    if (
+      issue.status === "invalidated" ||
+      (issue.status === status && !isLegacyUnknownIssue(issue)) ||
+      (status !== "open" &&
+        (issue.status === "answered" || issue.status === "not_applicable"))
+    ) {
+      return reject("invalid-transition")
+    }
+    let answer: ProjectIssue["answer"]
+    if (operation.type === "answer-issue") {
+      if (hasDuplicates(operation.evidenceIds)) return reject("duplicate-id")
+      if (operation.evidenceIds.some((id) => !knownEvidence.has(id))) {
+        return reject("missing-reference")
+      }
+      answer = { value: operation.value, evidenceIds: operation.evidenceIds }
+    }
+    const replyEvidence =
+      answer?.evidenceIds ??
+      (operation.type === "set-issue-status"
+        ? operation.evidence?.map(({ id }) => id)
+        : undefined)
+    issues = issues.map((current) =>
+      current === issue
+        ? {
+            ...issue,
+            status,
+            decisionOperationId: operation.id,
+            answer,
+            evidenceIds: replyEvidence?.length
+              ? [...new Set([...issue.evidenceIds, ...replyEvidence])].slice(
+                  0,
+                  32
+                )
+              : issue.evidenceIds,
+          }
+        : current
+    )
   } else {
     const item = items.find(({ id }) => id === operation.itemId)
     if (!item) return reject("missing-reference")
@@ -739,6 +844,21 @@ export function replayProjectSession(
   let answer: LegacyAnswer | undefined
   let decisionIndex = 0
   let seenCanonical = false
+  function anchorDecisions(toolCallId: string, operationId: string) {
+    session.lastToolCallId = toolCallId
+    session.lastToolOperationId = operationId
+    while (decisions[decisionIndex]?.afterOperationId === operationId) {
+      const { operation } = decisions[decisionIndex++]
+      if (
+        !operation.id.startsWith("decision:") ||
+        ("evidence" in operation && operation.evidence?.length) ||
+        ("evidenceIds" in operation && operation.evidenceIds.length) ||
+        !applySessionOperation(session, operation, applyHumanProjectOperation)
+      )
+        session.validDecisions = false
+    }
+  }
+
   for (const message of messages) {
     if (message.role === "user") {
       const sources = message.parts.flatMap(
@@ -788,6 +908,65 @@ export function replayProjectSession(
             text: entry.answer,
           }
           session.sources.push(source)
+          if ("issueId" in part.input) {
+            const { issueId } = part.input
+            const issue = session.state.issues.find(({ id }) => id === issueId)
+            const operationId = operationIdForCall(part.toolCallId)
+            if (issue?.status !== "open" || !operationId) continue
+
+            const value = entry.answer.trim()
+            const normalized = value.toLowerCase().replace(/[.!]+$/u, "")
+            const status =
+              entry.action ??
+              (openAnswers.has(normalized)
+                ? "unknown"
+                : notApplicableAnswers.has(normalized)
+                  ? "not_applicable"
+                  : normalized === "לדחות להמשך"
+                    ? "deferred"
+                    : undefined)
+            const { text, ...address } = source
+            const start = text.indexOf(value)
+            const quote = value.slice(0, 4000)
+            let evidenceId = `answer:${session.state.revision}`
+            for (
+              let suffix = 1;
+              session.state.evidence.some(({ id }) => id === evidenceId);
+              suffix++
+            ) {
+              evidenceId = `answer:${session.state.revision}:${suffix}`
+            }
+            const evidence = [
+              {
+                ...address,
+                id: evidenceId,
+                quote,
+                start,
+                end: start + quote.length,
+              },
+            ]
+            const accepted = applySessionOperation(
+              session,
+              {
+                version: 1,
+                projectId: session.state.projectId,
+                id: operationId,
+                baseRevision: session.state.revision,
+                issueId,
+                evidence,
+                ...(status
+                  ? { type: "set-issue-status", status }
+                  : {
+                      type: "answer-issue",
+                      value: value.slice(0, 600),
+                      evidenceIds: [evidence[0].id],
+                    }),
+              },
+              applyHumanProjectOperation
+            )
+            if (accepted) anchorDecisions(part.toolCallId, operationId)
+            continue
+          }
           // Historical calls did not carry item links. Scope compatibility to
           // one answered choice and the first single-field update that follows.
           if (questions.length === 1) {
@@ -837,19 +1016,7 @@ export function replayProjectSession(
       answer = undefined
 
       if (!operationId || session.state.revision === revision) continue
-      session.lastToolCallId = part.toolCallId
-      session.lastToolOperationId = operationId
-      while (decisions[decisionIndex]?.afterOperationId === operationId) {
-        const { operation } = decisions[decisionIndex++]
-        if (
-          !operation.id.startsWith("decision:") ||
-          (operation.type === "correct" &&
-            (operation.evidence.length > 0 ||
-              operation.evidenceIds.length > 0)) ||
-          !applySessionOperation(session, operation, applyHumanProjectOperation)
-        )
-          session.validDecisions = false
-      }
+      anchorDecisions(part.toolCallId, operationId)
     }
     if (answer?.source.messageId !== message.id) answer = undefined
   }

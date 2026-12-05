@@ -7,6 +7,7 @@ import Image from "next/image"
 import { useRef, useState } from "react"
 
 import { type GatewayModel } from "@/lib/models"
+import { outstandingIssues } from "@/lib/discovery-context"
 import { buildProjectBrief } from "@/lib/project-brief"
 import {
   replayProjectSession,
@@ -82,6 +83,7 @@ export function Chat({ models }: { models: GatewayModel[] }) {
 
   const session = replayProjectSession(messages, projectDecisions)
   const fields = [...session.fields.values()]
+  const outstanding = outstandingIssues(session)
   const isBusy = status === "submitted" || status === "streaming"
   const isReviewOpen = review === "open"
 
@@ -115,8 +117,37 @@ export function Chat({ models }: { models: GatewayModel[] }) {
     setProjectDecisions(next)
   }
 
+  function reopenIssue(issueId: string) {
+    if (isBusy || !session.lastToolOperationId) return
+    const next: LocalProjectDecision[] = [
+      ...projectDecisions,
+      {
+        afterOperationId: session.lastToolOperationId,
+        operation: {
+          version: 1,
+          projectId: session.state.projectId,
+          baseRevision: session.state.revision,
+          id: `decision:${crypto.randomUUID()}`,
+          type: "set-issue-status",
+          status: "open",
+          issueId,
+        },
+      },
+    ]
+    if (!replayProjectSession(messages, next).validDecisions) return
+    setProjectDecisions(next)
+    void sendMessage(undefined, {
+      body: { ...requestOptions.body, projectDecisions: next },
+    })
+  }
+
   const summaryProps = {
-    fields,
+    fields: fields.filter(({ key }) => !key.startsWith("issue:")),
+    issues: session.state.issues.filter(
+      ({ status }) => status !== "invalidated"
+    ),
+    outstandingCount: outstanding.length,
+    onReopen: reopenIssue,
     decisionItemIds: session.decisionItemIds,
     disabled: isBusy,
     onDecision: decide,
@@ -131,10 +162,16 @@ export function Chat({ models }: { models: GatewayModel[] }) {
   const lastMessage = messages.at(-1)
   const pendingQuestion =
     !isBusy && !error && lastMessage?.role === "assistant"
-      ? lastMessage.parts.find(
-          (part): part is Extract<typeof part, { type: "tool-ask_user" }> =>
-            part.type === "tool-ask_user" && part.state === "input-available"
-        )
+      ? lastMessage.parts
+          .slice(
+            lastMessage.parts.findLastIndex(
+              (part) => part.type === "step-start"
+            ) + 1
+          )
+          .findLast(
+            (part): part is Extract<typeof part, { type: "tool-ask_user" }> =>
+              part.type === "tool-ask_user" && part.state === "input-available"
+          )
       : undefined
 
   function retryResponse() {
@@ -322,12 +359,15 @@ export function Chat({ models }: { models: GatewayModel[] }) {
           source={buildProjectBrief({
             description,
             fields,
-            openQuestions:
-              pendingQuestion?.state === "input-available"
+            openQuestions: [
+              ...outstanding.map(({ description }) => description),
+              ...(pendingQuestion?.state === "input-available" &&
+              !("issueId" in pendingQuestion.input)
                 ? pendingQuestion.input.questions.map(
                     ({ question }) => question
                   )
-                : [],
+                : []),
+            ],
           })}
           isOpen={isReviewOpen}
           onBack={() => {

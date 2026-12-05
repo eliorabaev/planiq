@@ -13,7 +13,7 @@ export function createUpdateProjectStateTool(
 ) {
   return tool({
     description:
-      "Propose project details and open issues in Hebrew. Use the current baseRevision, new stable IDs for new entries, and dependsOnItemIds for conclusions that rely on other items. Cite exact quotes from the numbered source records using sourceIndex. For repeated quotes supply their UTF-16 start offset. Submit one batch per step.",
+      "Propose project details and open issues in Hebrew. Use the current baseRevision and stable IDs. For a conflict, cite the two conflicting claims as items and include both item IDs in the issue's dependsOnItemIds. Cite exact quotes from numbered sources using sourceIndex. For repeated quotes supply their UTF-16 start offset. Submit one batch per step.",
     inputSchema: chatProposalSchema,
     outputSchema: chatProposalResultSchema,
     execute: (update, { toolCallId }) =>

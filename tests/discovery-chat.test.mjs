@@ -1,0 +1,228 @@
+import assert from "node:assert/strict"
+import { test } from "node:test"
+import { convertToModelMessages, validateUIMessages } from "ai"
+
+import {
+  boundDiscoveryHistory,
+  LOCAL_DISCOVERY_CALL_PREFIX,
+  outstandingIssues,
+} from "../lib/discovery-context.ts"
+import { rankDiscoveryIssues } from "../lib/domain-profiles.ts"
+import {
+  applyChatProposal,
+  replayProjectSession,
+} from "../lib/project-state.ts"
+import { askUser, selectFocusedAsk } from "../tools/ask_user.ts"
+
+const question = "מה מסגרת התקציב לפרויקט?"
+const issue = {
+  id: "discovery:budget",
+  topic: "budget",
+  description: question,
+  kind: "gap",
+  evidenceIds: [],
+  dependsOnItemIds: [],
+}
+const focused = { issueId: issue.id, questions: [{ question, choices: [] }] }
+const user = {
+  role: "user",
+  id: "intake",
+  parts: [{ type: "text", text: "מתכננים שיפוץ" }],
+}
+const assistant = (id, ...parts) => ({ id, role: "assistant", parts })
+const answered = (id, input, answer, action) => ({
+  type: "tool-ask_user",
+  state: "output-available",
+  toolCallId: id,
+  input,
+  output: [
+    {
+      question: input.questions[0].question,
+      answer,
+      ...(action && { action }),
+    },
+  ],
+})
+
+test("question boundary rejects batches, duplicates, malformed choices and other issues", () => {
+  const other = { ...focused, issueId: "other" }
+  const withQuestion = (question, choices = []) => ({
+    ...focused,
+    questions: [{ question, choices }],
+  })
+  for (const candidates of [
+    [],
+    [focused, focused],
+    [other],
+    [{ ...focused, questions: [...focused.questions, ...focused.questions] }],
+    [withQuestion("מה התקציב? ומתי?")],
+    [withQuestion(question, ["א", "א", "ב"])],
+    [withQuestion(question, ["א", "ב"])],
+  ]) {
+    assert.equal(selectFocusedAsk(candidates, issue.id, question), undefined)
+  }
+  assert.deepEqual(selectFocusedAsk([focused], issue.id, question), focused)
+})
+
+test("linked replies replay evidence and outstanding status, including reopen and retry", async () => {
+  const proposal = { baseRevision: 0, evidence: [], items: [], issues: [issue] }
+  const toolCallId = LOCAL_DISCOVERY_CALL_PREFIX + "proposal"
+  const update = {
+    type: "tool-update_project_state",
+    state: "output-available",
+    toolCallId,
+    input: proposal,
+    output: applyChatProposal(
+      replayProjectSession([user]),
+      proposal,
+      toolCallId
+    ),
+  }
+  for (const [value, action, expected, count] of [
+    ["40,000 ₪ כולל מע״מ", undefined, "answered", 0],
+    ["לא ידוע כרגע", undefined, "unknown", 1],
+    ["לא רלוונטי", "not_applicable", "not_applicable", 0],
+    ["לדחות להמשך", "deferred", "deferred", 1],
+  ]) {
+    const answerId = LOCAL_DISCOVERY_CALL_PREFIX + expected
+    const reply = answered(answerId, focused, value, action)
+    await validateUIMessages({
+      messages: [assistant("answer", reply)],
+      tools: { ask_user: askUser },
+    })
+    const prefix = [
+      user,
+      assistant("turn", update, { type: "step-start" }, reply),
+    ]
+    const session = replayProjectSession(prefix)
+    assert.equal(session.state.issues[0].status, expected)
+    assert.equal(outstandingIssues(session).length, count)
+    assert.equal(session.state.evidence[0].quote, value)
+    assert.equal(rankDiscoveryIssues(session.state, "renovation").length, 0)
+
+    const decision = {
+      afterOperationId: `tool:${answerId}`,
+      operation: {
+        version: 1,
+        projectId: user.id,
+        baseRevision: session.state.revision,
+        id: "decision:manual-reopen",
+        type: "set-issue-status",
+        issueId: issue.id,
+        status: "open",
+      },
+    }
+    const retry = replayProjectSession(prefix, [decision])
+    assert.equal(retry.validDecisions, true)
+    assert.equal(rankDiscoveryIssues(retry.state, "renovation")[0].id, issue.id)
+    assert.deepEqual(retry.state.evidence, session.state.evidence)
+    const history = await convertToModelMessages(
+      boundDiscoveryHistory(prefix, retry)
+    )
+    assert.deepEqual(
+      history.map(({ role }) => role),
+      ["user", "assistant", "user"]
+    )
+    assert.deepEqual(history.at(-1).content, [{ type: "text", text: value }])
+  }
+})
+
+test("a newer signed legacy multi-question group survives oversized text and older history", async () => {
+  const legacy = {
+    questions: [
+      { question: "מה התקציב?", choices: ["א", "ב", "ג"] },
+      { question: "מהו מועד היעד?", choices: ["ד", "ה", "ו"] },
+    ],
+  }
+  const older = answered("old-tool", { questions: [legacy.questions[0]] }, "א")
+  const latest = {
+    ...answered("gemini-tool", legacy, "ב"),
+    output: [
+      { question: "מה התקציב?", answer: "ב" },
+      { question: "מהו מועד היעד?", answer: "ו" },
+    ],
+    callProviderMetadata: { google: { thoughtSignature: "current-signature" } },
+  }
+  const turns = [
+    user,
+    assistant("old", { type: "text", text: "x".repeat(40_000) }, older),
+    assistant("continued", { type: "text", text: "y".repeat(40_000) }, latest),
+  ]
+  const validated = await validateUIMessages({
+    messages: turns,
+    tools: { ask_user: askUser },
+  })
+  const session = replayProjectSession(validated)
+  assert.deepEqual(
+    session.sources.map(({ text }) => text),
+    [user.parts[0].text, "א", "ב", "ו"]
+  )
+  const history = await convertToModelMessages(
+    boundDiscoveryHistory(validated, session),
+    { ignoreIncompleteToolCalls: true }
+  )
+  assert.deepEqual(
+    history.map(({ role }) => role),
+    ["user", "assistant", "tool"]
+  )
+  assert.equal(history[1].content[0].toolCallId, "gemini-tool")
+  assert.deepEqual(
+    history[1].content[0].providerOptions,
+    latest.callProviderMetadata
+  )
+  assert.equal(history[2].content[0].toolCallId, "gemini-tool")
+  assert.deepEqual(history[2].content[0].output.value, latest.output)
+})
+
+test("a live model conflict inherits both verified claim citations on replay", () => {
+  const source = {
+    ...user,
+    parts: [
+      { type: "text", text: "המסירה ביוני" },
+      { type: "text", text: "המסירה ביולי" },
+    ],
+  }
+  const session = replayProjectSession([source])
+  const input = {
+    baseRevision: 0,
+    evidence: session.sources.map(({ text }, sourceIndex) => ({
+      id: `cite-${sourceIndex}`,
+      quote: text,
+      sourceIndex,
+    })),
+    items: session.sources.map(({ text }, index) => ({
+      id: `claim-${index}`,
+      label: "מועד מסירה",
+      value: text,
+      evidenceIds: [`cite-${index}`],
+      dependsOnItemIds: [],
+    })),
+    issues: [
+      {
+        ...issue,
+        id: "delivery-conflict",
+        topic: "schedule",
+        kind: "conflict",
+        description: "איזה מועד מסירה חל על הפרויקט?",
+        dependsOnItemIds: ["claim-0", "claim-1"],
+      },
+    ],
+  }
+  const output = applyChatProposal(session, input, "conflict")
+  assert.equal(output.accepted, true)
+  const replayed = replayProjectSession([
+    source,
+    assistant("conflict-turn", {
+      type: "tool-update_project_state",
+      state: "output-available",
+      toolCallId: "conflict",
+      input,
+      output,
+    }),
+  ])
+  assert.deepEqual(replayed.state, session.state)
+  assert.deepEqual(
+    rankDiscoveryIssues(replayed.state, "renovation")[0].evidenceIds,
+    ["cite-0", "cite-1"]
+  )
+})

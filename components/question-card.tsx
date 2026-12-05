@@ -1,6 +1,8 @@
 "use client"
 
 import { type AskUserToolPart } from "@/tools"
+import { issueActions } from "@/tools/ask_user"
+import { Button } from "@/components/ui/button"
 import {
   Questionnaire,
   QuestionnaireActions,
@@ -23,10 +25,11 @@ export function QuestionCard({
   part: AskUserToolPart
   onAnswer: (
     toolCallId: string,
-    answers: { question: string; answer: string }[]
+    answers: Extract<AskUserToolPart, { state: "output-available" }>["output"]
   ) => void
 }) {
   const questions = part.state === "input-available" ? part.input.questions : []
+  const focused = part.state === "input-available" && "issueId" in part.input
 
   return (
     <section
@@ -97,8 +100,14 @@ export function QuestionCard({
                   </QuestionnaireChoice>
                 ))}
                 <QuestionnaireInput
-                  aria-label="תשובה אחרת"
-                  placeholder="כתבו תשובה אחרת…"
+                  aria-label={
+                    question.choices.length ? "תשובה אחרת" : "התשובה שלכם"
+                  }
+                  placeholder={
+                    question.choices.length
+                      ? "כתבו תשובה אחרת…"
+                      : "כתבו כאן את התשובה שלכם…"
+                  }
                   className="rounded-lg border-input bg-background text-start md:text-base"
                   render={(props, { filled }) => (
                     <input {...props} dir={filled ? "auto" : "rtl"} />
@@ -122,6 +131,31 @@ export function QuestionCard({
             </QuestionnaireSubmit>
           </QuestionnaireActions>
         </Questionnaire>
+      )}
+      {focused && questions[0] && (
+        <div className="mt-3 flex flex-wrap gap-1">
+          {(Object.keys(issueActions) as (keyof typeof issueActions)[]).map(
+            (action) => (
+              <Button
+                key={action}
+                type="button"
+                variant="outline"
+                className="min-h-11"
+                onClick={() =>
+                  onAnswer(part.toolCallId, [
+                    {
+                      question: questions[0].question,
+                      answer: issueActions[action],
+                      action,
+                    },
+                  ])
+                }
+              >
+                {issueActions[action]}
+              </Button>
+            )
+          )}
+        </div>
       )}
     </section>
   )
