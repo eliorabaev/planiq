@@ -210,7 +210,10 @@ export function Chat({ models }: { models: GatewayModel[] }) {
     pendingQuestions,
   })
 
-  async function generateBriefDraft(targetKey: string) {
+  async function generateBriefDraft(
+    targetKey: string,
+    trigger: "open_review" | "regenerate"
+  ) {
     briefRequest.current?.controller.abort()
     const requestId = (briefRequest.current?.id ?? 0) + 1
     const controller = new AbortController()
@@ -226,6 +229,7 @@ export function Chat({ models }: { models: GatewayModel[] }) {
           messages,
           projectDecisions,
           pendingQuestions,
+          trigger,
         }),
         signal: controller.signal,
       })
@@ -275,7 +279,7 @@ export function Chat({ models }: { models: GatewayModel[] }) {
         fallback: false,
       })
       setReview("open")
-      void generateBriefDraft(deterministicBrief)
+      void generateBriefDraft(deterministicBrief, "open_review")
       return
     }
     setReview("open")
@@ -468,7 +472,7 @@ export function Chat({ models }: { models: GatewayModel[] }) {
           isGenerating={isGeneratingBrief}
           fallbackUsed={briefDraft?.fallback ?? false}
           onRegenerate={() => {
-            void generateBriefDraft(deterministicBrief)
+            void generateBriefDraft(deterministicBrief, "regenerate")
           }}
           isOpen={isReviewOpen}
           onBack={() => {

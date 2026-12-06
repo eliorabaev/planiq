@@ -1,5 +1,5 @@
 import { createGoogle } from "@ai-sdk/google"
-import { generateText, Output, type LanguageModel } from "ai"
+import { APICallError, generateText, Output, type LanguageModel } from "ai"
 import { z } from "zod"
 
 import { logEvent } from "@/lib/logger"
@@ -7,11 +7,11 @@ import { GEMINI_MODEL } from "@/lib/models"
 import {
   buildCanonicalProjectBriefArtifact,
   buildCompletenessNote,
+  buildDeterministicStructuredBrief,
   deterministicEntryForFact,
   projectBriefFacts,
   renderStructuredBrief,
   type BriefEntry,
-  type BriefEntryStatus,
   type BriefSection,
   type CanonicalBriefInput,
   type CanonicalBriefProjection,
@@ -163,7 +163,7 @@ const BRIEF_SYNTHESIS_PROMPT = `אתם כותבי מסמכי אפיון ודרי
    - אילוצים ומגבלות (kind: "constraints", העדיפו layout: "table" כשיש שני אילוצים ומעלה).
    - קריטריוני קבלה (kind: "acceptance") — תנאי בדיקה ומסירה בלבד. אם נמסר רק מדד הצלחה עסקי, הציבו אותו ב-"objectives" וקבעו acceptanceStatus: "not_defined" עם acceptanceEmptyNotice קצר.
 6. שמרו על סמכות הנתונים ללא פשרות:
-   - השתמשו ב-description, confirmedItems ו-answeredQuestions בלבד ב-backgroundParagraphs וב-sections.
+   - השתמשו ב-description כרקע בלבד. השתמשו ב-confirmedItems שאושרו וב-answeredQuestions מהיסטוריה ישנה בלבד ב-sections. אין להציג תשובת עבר כאישור אנושי.
    - פריטים מ-proposedItems אינם מאושרים — הציגו אותם אך ורק ב-unconfirmedProposals בניסוח תמציתי המבהיר מה ממתין לאישור.
    - basis="stated" פירושו שהערך תואם ציטוט ישיר, אך עדיין נדרש אישור; basis="interpretation" הוא פרשנות בלבד. שמרו על ההבחנה בתוך unconfirmedProposals.
    - אם אין פריטים מאושרים או תיאור מקור, השאירו backgroundParagraphs ריק. אל תשתמשו בהצעות או בשאלות פתוחות כדי למלא רקע או סעיפים.
@@ -177,7 +177,7 @@ const BRIEF_SYNTHESIS_PROMPT = `אתם כותבי מסמכי אפיון ודרי
 const leakedMetadataPattern =
   /(?:\b(?:D0|[IQP]\d+)\b|discovery:|legacy:|discovery-local:|answer:\d+|\bev\d+\b)/u
 
-const unresolvedAuthorities = new Set<BriefEntryStatus>([
+const unresolvedAuthorities = new Set<CanonicalFact["authority"]>([
   "conflict",
   "open",
   "unknown",
@@ -231,7 +231,7 @@ function buildPromptPayload(
     answeredQuestions: projection.facts
       .filter(
         ({ authority, sourceRef }) =>
-          authority === "confirmed" && sourceRef.kind === "issue"
+          authority === "stated" && sourceRef.kind === "issue"
       )
       .map(({ key, topic, question, text, quotes }) => ({
         sourceKey: key,
@@ -281,12 +281,29 @@ function resolveFacts(
   return resolved.length ? resolved : undefined
 }
 
+type DraftLocation =
+  | {
+      part: "background" | "proposal" | "unresolved_decision" | "not_applicable"
+      entry: number
+    }
+  | {
+      part: "section"
+      section: number
+      kind: BriefSection["kind"]
+      entry: number
+    }
+
 function makeEntry(
   facts: readonly CanonicalFact[],
   fields: Pick<BriefEntry, "label" | "text" | "grounded" | "status">
 ): BriefEntry {
   return {
     ...fields,
+    authority: facts.some(({ authority }) => authority === "context")
+      ? "context"
+      : facts.some(({ authority }) => authority === "stated")
+        ? "stated"
+        : undefined,
     sourceRefs: facts.map(({ sourceRef }) => sourceRef),
     evidenceIds: [
       ...new Set(facts.flatMap(({ evidenceIds }) => evidenceIds)),
@@ -304,9 +321,47 @@ export function validateAndBuildSynthesizedBrief(
   input: CanonicalBriefInput,
   projection = projectBriefFacts(input)
 ):
-  { ok: true; artifact: ProjectBriefArtifact } | { ok: false; reason: string } {
+  | { ok: true; artifact: ProjectBriefArtifact }
+  | { ok: false; reason: string; diagnostic?: Record<string, unknown> } {
   const { byKey, facts } = projection
   const covered = new Set<string>()
+
+  const rejectedCitations = (
+    location: DraftLocation,
+    keys: readonly string[],
+    allowed: readonly CanonicalFact["authority"][],
+    required?: CanonicalFact["authority"]
+  ) => {
+    const refs = [...new Set(keys)]
+    const cited = refs.flatMap((key) => {
+      const fact = byKey.get(key)
+      return fact
+        ? [{ key: fact.key, authority: fact.authority, basis: fact.basis }]
+        : []
+    })
+    const unknownKeyCount = refs.length - cited.length
+    const disallowed = cited.filter(
+      ({ authority }) => !allowed.includes(authority)
+    )
+    return {
+      ok: false as const,
+      reason: "authority_violation",
+      diagnostic: {
+        ...location,
+        violation: unknownKeyCount
+          ? "unknown_source_key"
+          : !refs.length
+            ? "no_source_keys"
+            : disallowed.length
+              ? "disallowed_authority"
+              : "required_authority_missing",
+        allowedAuthorities: allowed,
+        requiredAuthority: required,
+        unknownKeyCount,
+        cited,
+      },
+    }
+  }
 
   const checkCleanText = (
     text: string,
@@ -321,10 +376,20 @@ export function validateAndBuildSynthesizedBrief(
   }
 
   const background: BriefEntry[] = []
-  for (const para of draft.backgroundParagraphs) {
+  for (const [index, para] of draft.backgroundParagraphs.entries()) {
     const cited = resolveFacts(para.sourceKeys, byKey)
-    if (!cited || cited.some(({ authority }) => authority !== "confirmed")) {
-      return { ok: false, reason: "authority_violation" }
+    const allowed = ["confirmed", "stated", "context"] as const
+    if (
+      !cited ||
+      cited.some(
+        ({ authority }) => !allowed.some((value) => value === authority)
+      )
+    ) {
+      return rejectedCitations(
+        { part: "background", entry: index + 1 },
+        para.sourceKeys,
+        allowed
+      )
     }
     const err = checkCleanText(para.text, cited)
     if (err) return { ok: false, reason: err }
@@ -333,15 +398,30 @@ export function validateAndBuildSynthesizedBrief(
   }
 
   const sections: BriefSection[] = []
-  for (const section of draft.sections) {
+  for (const [sectionIndex, section] of draft.sections.entries()) {
     if (leakedMetadataPattern.test(section.title)) {
       return { ok: false, reason: "metadata_leak_detected" }
     }
     const entries: BriefEntry[] = []
-    for (const item of section.items) {
+    for (const [index, item] of section.items.entries()) {
       const cited = resolveFacts(item.sourceKeys, byKey)
-      if (!cited || cited.some(({ authority }) => authority !== "confirmed")) {
-        return { ok: false, reason: "authority_violation" }
+      const allowed = ["confirmed", "stated"] as const
+      if (
+        !cited ||
+        cited.some(
+          ({ authority }) => !allowed.some((value) => value === authority)
+        )
+      ) {
+        return rejectedCitations(
+          {
+            part: "section",
+            section: sectionIndex + 1,
+            kind: section.kind,
+            entry: index + 1,
+          },
+          item.sourceKeys,
+          allowed
+        )
       }
       const err = checkCleanText(item.text, cited, item.label)
       if (err) return { ok: false, reason: err }
@@ -358,30 +438,23 @@ export function validateAndBuildSynthesizedBrief(
     }
   }
 
-  const confirmedFacts = facts.filter(
-    ({ authority }) => authority === "confirmed"
-  )
-  const missingConfirmed = confirmedFacts.filter(
-    ({ key }) => key !== "D0" && !covered.has(key)
-  )
-  if (
-    missingConfirmed.length > 0 ||
-    (background.length === 0 && Boolean(input.description?.trim()))
-  ) {
-    return { ok: false, reason: "incomplete_confirmed_coverage" }
-  }
-
   const proposals: BriefEntry[] = []
-  for (const prop of draft.unconfirmedProposals) {
+  for (const [index, prop] of draft.unconfirmedProposals.entries()) {
     const cited = resolveFacts(prop.sourceKeys, byKey)
+    const allowed = ["proposed", "confirmed", "stated", "context"] as const
     if (
       !cited ||
       !cited.some(({ authority }) => authority === "proposed") ||
       cited.some(
-        ({ authority }) => authority !== "proposed" && authority !== "confirmed"
+        ({ authority }) => !allowed.some((value) => value === authority)
       )
     ) {
-      return { ok: false, reason: "authority_violation" }
+      return rejectedCitations(
+        { part: "proposal", entry: index + 1 },
+        prop.sourceKeys,
+        allowed,
+        "proposed"
+      )
     }
     const err = checkCleanText(prop.text, cited)
     if (err) return { ok: false, reason: err }
@@ -398,13 +471,17 @@ export function validateAndBuildSynthesizedBrief(
   }
 
   const unresolvedDecisions: BriefEntry[] = []
-  for (const dec of draft.unresolvedDecisions) {
+  for (const [index, dec] of draft.unresolvedDecisions.entries()) {
     const cited = resolveFacts(dec.sourceKeys, byKey)
     if (
       !cited ||
       cited.some(({ authority }) => !unresolvedAuthorities.has(authority))
     ) {
-      return { ok: false, reason: "authority_violation" }
+      return rejectedCitations(
+        { part: "unresolved_decision", entry: index + 1 },
+        dec.sourceKeys,
+        [...unresolvedAuthorities]
+      )
     }
     const err = checkCleanText(dec.text, cited, dec.topicTitle)
     if (err) return { ok: false, reason: err }
@@ -419,13 +496,17 @@ export function validateAndBuildSynthesizedBrief(
   }
 
   const notApplicableDecisions: BriefEntry[] = []
-  for (const dec of draft.notApplicableDecisions) {
+  for (const [index, dec] of draft.notApplicableDecisions.entries()) {
     const cited = resolveFacts(dec.sourceKeys, byKey)
     if (
       !cited ||
       cited.some(({ authority }) => authority !== "not_applicable")
     ) {
-      return { ok: false, reason: "authority_violation" }
+      return rejectedCitations(
+        { part: "not_applicable", entry: index + 1 },
+        dec.sourceKeys,
+        ["not_applicable"]
+      )
     }
     const err = checkCleanText(dec.text, cited, dec.topicTitle)
     if (err) return { ok: false, reason: err }
@@ -439,7 +520,29 @@ export function validateAndBuildSynthesizedBrief(
     )
   }
 
-  // Deterministically preserve any canonical proposals or decisions omitted by the model.
+  // Keep uncited current facts even when Gemini omits a passage or section.
+  const omitted = facts.filter(
+    ({ key, authority }) =>
+      !covered.has(key) &&
+      (authority === "context" ||
+        authority === "confirmed" ||
+        authority === "stated")
+  )
+  if (omitted.length) {
+    const canonical = buildDeterministicStructuredBrief(input, {
+      ...projection,
+      facts: omitted,
+    })
+    background.push(...canonical.background)
+    for (const section of canonical.sections) {
+      if (!section.entries.length) continue
+      const existing = sections.find(({ kind }) => kind === section.kind)
+      if (existing) existing.entries.push(...section.entries)
+      else sections.push(section)
+    }
+  }
+
+  // Preserve canonical proposals and decisions omitted by the model.
   for (const fact of facts) {
     if (covered.has(fact.key)) continue
     if (fact.authority === "proposed") {
@@ -480,7 +583,15 @@ export function validateAndBuildSynthesizedBrief(
   const title =
     draft.title &&
     !leakedMetadataPattern.test(draft.title) &&
-    !hasUngroundedNumbers(draft.title, confirmedFacts)
+    !hasUngroundedNumbers(
+      draft.title,
+      facts.filter(
+        ({ authority }) =>
+          authority === "context" ||
+          authority === "confirmed" ||
+          authority === "stated"
+      )
+    )
       ? draft.title
       : undefined
 
@@ -489,7 +600,7 @@ export function validateAndBuildSynthesizedBrief(
     hasBusinessObjective,
     unresolvedCount: unresolvedDecisions.length,
     proposalCount: proposals.length,
-    confirmedCount: confirmedFacts.length,
+    facts,
   })
   // Never let a completeness note contradict an explicitly excluded (not_applicable) decision.
   const mentionsExcludedTopic =
@@ -535,27 +646,48 @@ export async function synthesizeProjectBrief({
   apiKey,
   model,
   signal,
+  trigger,
 }: {
   input: CanonicalBriefInput
   apiKey?: string
   model?: LanguageModel
   signal?: AbortSignal
+  trigger?: "open_review" | "regenerate"
 }): Promise<ProjectBriefArtifact> {
   const projection = projectBriefFacts(input)
+  const startedAt = Date.now()
+  const requestId = crypto.randomUUID()
+  const context = {
+    requestId,
+    trigger: trigger ?? "unspecified",
+    profile: input.profile,
+    revision: input.state.revision,
+  }
   if (projection.facts.length === 0) {
+    logEvent("info", "brief.synthesis.skipped", {
+      ...context,
+      reason: "no_project_facts",
+    })
     return buildCanonicalProjectBriefArtifact(input)
   }
-
-  const startedAt = Date.now()
+  const factCounts: Record<string, number> = {}
+  for (const { authority, basis } of projection.facts) {
+    const category =
+      authority === "proposed" && basis ? `proposed_${basis}` : authority
+    factCounts[category] = (factCounts[category] ?? 0) + 1
+  }
+  logEvent("info", "brief.synthesis.started", { ...context, factCounts })
+  let tokenUsage: { inputTokens?: number; outputTokens?: number } | undefined
   const fallbackWith = (
     reason: string,
-    error?: string
+    diagnostic?: Record<string, unknown>
   ): ProjectBriefArtifact => {
     logEvent("warn", "brief.synthesis.fallback", {
-      profile: input.profile,
+      ...context,
+      ...tokenUsage,
       reason,
       durationMs: Date.now() - startedAt,
-      ...(error ? { error } : {}),
+      diagnostic,
     })
     return {
       ...buildCanonicalProjectBriefArtifact(input),
@@ -578,7 +710,7 @@ export async function synthesizeProjectBrief({
     : AbortSignal.timeout(BRIEF_TIMEOUT_MS)
 
   try {
-    const { output } = await generateText({
+    const { output, usage } = await generateText({
       model: resolvedModel,
       system: BRIEF_SYNTHESIS_PROMPT,
       prompt: `נתוני הפרויקט הקנוניים לניסוח מסמך האפיון:\n${JSON.stringify(
@@ -589,25 +721,43 @@ export async function synthesizeProjectBrief({
       maxRetries: 0,
       abortSignal,
     })
+    tokenUsage = {
+      inputTokens: usage.inputTokens,
+      outputTokens: usage.outputTokens,
+    }
 
     const parsed = aiBriefDraftSchema.safeParse(output)
-    if (!parsed.success) return fallbackWith("invalid_draft_shape")
+    if (!parsed.success) {
+      return fallbackWith("invalid_draft_shape", {
+        issueCount: parsed.error.issues.length,
+        issueCodes: [...new Set(parsed.error.issues.map(({ code }) => code))],
+      })
+    }
     const validated = validateAndBuildSynthesizedBrief(
       parsed.data,
       input,
       projection
     )
-    if (!validated.ok) return fallbackWith(validated.reason)
+    if (!validated.ok)
+      return fallbackWith(validated.reason, validated.diagnostic)
     logEvent("info", "brief.synthesis.succeeded", {
-      profile: input.profile,
+      ...context,
+      ...tokenUsage,
       durationMs: Date.now() - startedAt,
       traceCount: validated.artifact.traceability.length,
     })
     return validated.artifact
   } catch (err) {
-    return fallbackWith(
-      "provider_error",
-      err instanceof Error ? err.message.slice(0, 200) : undefined
-    )
+    const providerHttpError = APICallError.isInstance(err)
+    return fallbackWith("provider_error", {
+      cause: signal?.aborted
+        ? "request_aborted"
+        : abortSignal.aborted
+          ? "deadline_exceeded"
+          : providerHttpError
+            ? "provider_http_error"
+            : "generation_failed",
+      httpStatus: providerHttpError ? err.statusCode : undefined,
+    })
   }
 }

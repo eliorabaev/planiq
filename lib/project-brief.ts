@@ -101,7 +101,7 @@ export type BriefEntryStatus =
 /** Single normalized canonical record shared by deterministic rendering and AI synthesis. */
 export type CanonicalFact = {
   key: string
-  authority: BriefEntryStatus
+  authority: BriefEntryStatus | "context" | "stated"
   sourceRef: BriefSourceRef
   evidenceIds: readonly string[]
   quotes: readonly string[]
@@ -125,7 +125,7 @@ export type BriefTraceEntry = {
   humanId?: string
   sectionTitle: string
   text: string
-  status: BriefEntryStatus
+  status: CanonicalFact["authority"]
   sourceRefs: readonly BriefSourceRef[]
   evidenceIds: readonly string[]
 }
@@ -147,6 +147,7 @@ export type BriefEntry = {
   label?: string
   text: string
   grounded?: boolean
+  authority?: "context" | "stated"
   status?: Exclude<BriefEntryStatus, "confirmed" | "proposed">
   sourceRefs: readonly BriefSourceRef[]
   evidenceIds: readonly string[]
@@ -453,7 +454,7 @@ export function projectBriefFacts({
   if (trimmedDescription) {
     push({
       key: "D0",
-      authority: "confirmed",
+      authority: "context",
       sourceRef: { kind: "description" },
       evidenceIds: [],
       quotes: [],
@@ -492,6 +493,11 @@ export function projectBriefFacts({
     })
   }
 
+  const discoveryIssueIds = new Set(
+    state.journal.flatMap(({ operation }) =>
+      operation.type === "discovery" ? operation.issues.map(({ id }) => id) : []
+    )
+  )
   const recordedQuestions = new Set<string>()
   let issueIdx = 0
   for (const issue of [...state.issues].sort(byId)) {
@@ -500,7 +506,8 @@ export function projectBriefFacts({
       ...issue.evidenceIds,
       ...(issue.answer?.evidenceIds ?? []),
     ])
-    const quotes = quotesFor(evidenceIds)
+    const discoveryIssue = discoveryIssueIds.has(issue.id)
+    const quotes = discoveryIssue ? [] : quotesFor(evidenceIds)
     const key = `Q${++issueIdx}`
 
     if (issue.status === "not_applicable") {
@@ -518,10 +525,13 @@ export function projectBriefFacts({
       continue
     }
 
-    if (issue.status === "answered" && issue.answer) {
+    if (issue.status === "answered") {
+      // Modern replies contribute evidence to atomic items. Historical
+      // transcripts can still display their directly stated issue answers.
+      if (discoveryIssue || !issue.answer) continue
       push({
         key,
-        authority: "confirmed",
+        authority: "stated",
         sourceRef: { kind: "issue", id: issue.id },
         evidenceIds,
         quotes,
@@ -598,21 +608,31 @@ export function deterministicEntryForFact(
       resolveSection(fact.topic, profile).title)
     : undefined
   if (fact.authority === "proposed") {
+    const statement =
+      fact.label && fact.label !== fact.text
+        ? `${fact.label}: ${fact.text}`
+        : fact.text
     return {
       text:
         fact.basis === "stated"
-          ? `נמסר במפורש: ${fact.label ? `${fact.label}: ` : ""}${fact.text}`
+          ? `נמסר במפורש: ${statement}`
           : fact.basis === "interpretation"
-            ? `פרשנות מהשיחה: ${fact.label ? `${fact.label}: ` : ""}${fact.text}`
-            : fact.label
-              ? `${fact.label}: ${fact.text}`
-              : fact.text,
+            ? `פרשנות מהשיחה: ${statement}`
+            : statement,
       grounded: fact.grounded,
       sourceRefs: [fact.sourceRef],
       evidenceIds: fact.evidenceIds,
     }
   }
-  if (fact.authority !== "confirmed") {
+  if (fact.authority === "context") {
+    return {
+      text: fact.text,
+      authority: "context",
+      sourceRefs: [fact.sourceRef],
+      evidenceIds: fact.evidenceIds,
+    }
+  }
+  if (fact.authority !== "confirmed" && fact.authority !== "stated") {
     return {
       label:
         fact.sourceRef.kind === "pending-question" ? "המשך אפיון" : topicLabel,
@@ -628,6 +648,7 @@ export function deterministicEntryForFact(
       (fact.topic ? topicMeta[fact.topic]?.label : undefined) ??
       (fact.question ? stripQuestionBoilerplate(fact.question) : undefined),
     text: fact.text,
+    authority: fact.authority === "stated" ? "stated" : undefined,
     sourceRefs: [fact.sourceRef],
     evidenceIds: fact.evidenceIds,
   }
@@ -642,16 +663,22 @@ export function buildCompletenessNote({
   hasBusinessObjective,
   unresolvedCount,
   proposalCount,
-  confirmedCount,
+  facts,
 }: {
   hasAcceptanceCriteria: boolean
   hasBusinessObjective: boolean
   unresolvedCount: number
   proposalCount: number
-  confirmedCount: number
+  facts: readonly CanonicalFact[]
 }): string | undefined {
   const gaps: string[] = []
-  if (confirmedCount <= 2) gaps.push("חלק ניכר מדרישות הפרויקט טרם הוגדר")
+  const knownCount = facts.filter(
+    ({ authority, basis }) =>
+      authority === "confirmed" ||
+      authority === "stated" ||
+      (authority === "proposed" && basis === "stated")
+  ).length
+  if (knownCount <= 2) gaps.push("חלק ניכר מדרישות הפרויקט טרם הוגדר")
   if (!hasAcceptanceCriteria) {
     gaps.push(
       hasBusinessObjective
@@ -698,18 +725,12 @@ export function buildDeterministicStructuredBrief(
   const proposals: BriefEntry[] = []
   const unresolvedDecisions: BriefEntry[] = []
   const notApplicableDecisions: BriefEntry[] = []
-  let confirmedCount = 0
   let hasBusinessObjective = false
   let hasAcceptanceCriteria = false
 
   for (const fact of projection.facts) {
-    if (fact.key === "D0") {
-      confirmedCount++
-      background.push({
-        text: fact.text,
-        sourceRefs: [fact.sourceRef],
-        evidenceIds: [],
-      })
+    if (fact.authority === "context") {
+      background.push(deterministicEntryForFact(fact, profile))
       continue
     }
     if (fact.authority === "proposed") {
@@ -720,12 +741,11 @@ export function buildDeterministicStructuredBrief(
       notApplicableDecisions.push(deterministicEntryForFact(fact, profile))
       continue
     }
-    if (fact.authority !== "confirmed") {
+    if (fact.authority !== "confirmed" && fact.authority !== "stated") {
       unresolvedDecisions.push(deterministicEntryForFact(fact, profile))
       continue
     }
 
-    confirmedCount++
     if (
       fact.sourceRef.kind === "issue" &&
       fact.topic === "acceptance" &&
@@ -736,10 +756,10 @@ export function buildDeterministicStructuredBrief(
         profile === "software" || profile === "organization"
           ? "יעדים עסקיים ומדדי הצלחה"
           : "מטרות ומדדי הצלחה"
+      const entry = deterministicEntryForFact(fact, profile)
       sectionFor("objectives", title).entries.push({
-        text: fact.text,
-        sourceRefs: [fact.sourceRef],
-        evidenceIds: fact.evidenceIds,
+        ...entry,
+        label: undefined,
       })
       continue
     }
@@ -796,7 +816,7 @@ export function buildDeterministicStructuredBrief(
       hasBusinessObjective,
       unresolvedCount: unresolvedDecisions.length,
       proposalCount: proposals.length,
-      confirmedCount,
+      facts: projection.facts,
     }),
     background,
     sections,
@@ -838,7 +858,7 @@ export function renderStructuredBrief(
     traceability.push({
       sectionTitle: "רקע ומטרת הפרויקט",
       text: entry.text,
-      status: "confirmed",
+      status: entry.authority ?? "confirmed",
       sourceRefs: entry.sourceRefs,
       evidenceIds: entry.evidenceIds,
     })
@@ -873,7 +893,7 @@ export function renderStructuredBrief(
           humanId,
           sectionTitle: section.title,
           text: entry.label ? `${entry.label}: ${entry.text}` : entry.text,
-          status: "confirmed",
+          status: entry.authority ?? "confirmed",
           sourceRefs: entry.sourceRefs,
           evidenceIds: entry.evidenceIds,
         })
@@ -892,7 +912,7 @@ export function renderStructuredBrief(
           humanId,
           sectionTitle: section.title,
           text: entry.label ? `${entry.label}: ${entry.text}` : entry.text,
-          status: "confirmed",
+          status: entry.authority ?? "confirmed",
           sourceRefs: entry.sourceRefs,
           evidenceIds: entry.evidenceIds,
         })

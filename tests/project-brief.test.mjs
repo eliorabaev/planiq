@@ -13,6 +13,7 @@ import {
   projectBriefFacts,
 } from "../lib/project-brief.ts"
 import {
+  applyDiscoveryTurn,
   createProjectState,
   replayProjectSession,
 } from "../lib/project-state.ts"
@@ -551,6 +552,213 @@ test("AI synthesis enforces authority, blocks fabricated numbers and metadata le
   assert.equal(validateAndBuildSynthesizedBrief(leaked, input, projection).ok, false)
 })
 
+test("S1 replay gives synthesis and fallback the same active facts and keeps prior raw answers out", async (t) => {
+  const { synthesizeProjectBrief } = await loadWorkspaceModule(
+    "../lib/brief-synthesis.ts"
+  )
+  const description = "אנחנו מרפאה קטנה וצריכים מערכת לקביעת תורים."
+  const booking = "המטופלים צריכים להיות מסוגלים לקבוע תור בעצמם באינטרנט"
+  const sms = "אנחנו רוצים לשלוח תזכורות ב-SMS"
+  const whatsapp = "תזכורות בוואטסאפ בלבד"
+  const update = `עוד לא החלטתי. עדכון: במקום SMS אנחנו רוצים ${whatsapp}.`
+  const messages = [
+    {
+      id: "clinic",
+      role: "user",
+      parts: [{ type: "text", text: description }],
+    },
+  ]
+
+  function record(data, answer) {
+    const session = replayProjectSession(messages)
+    const id = `clinic-turn-${messages.length}`
+    const input = {
+      facts: [],
+      changes: [],
+      ambiguities: [],
+      unresolvedDecisions: [],
+      nextQuestion: null,
+      ...data,
+    }
+    const { accepted, operationId, focusIssueId, question } =
+      applyDiscoveryTurn(session, input, id)
+    assert.equal(accepted, true)
+    const parts = [
+      {
+        type: "tool-update_project_state",
+        toolCallId: id,
+        state: "output-available",
+        input,
+        output: { accepted, operationId },
+      },
+    ]
+    if (question)
+      parts.push({
+        type: "tool-ask_user",
+        toolCallId: `${id}-ask`,
+        state: "output-available",
+        input: { issueId: focusIssueId, questions: [question] },
+        output: [{ question: question.question, answer }],
+      })
+    messages.push({ id: `${id}-message`, role: "assistant", parts })
+  }
+
+  record(
+    {
+      nextQuestion: {
+        topic: "booking-channel",
+        topicLabel: "ערוץ קביעת תורים",
+        question: "איך יקבעו המטופלים תורים?",
+        choices: [],
+      },
+    },
+    `${booking}. ${sms}.`
+  )
+  record(
+    {
+      facts: [
+        {
+          label: "קביעה עצמאית",
+          value: booking,
+          quote: booking,
+          kind: "stated",
+        },
+        {
+          label: "שליחת תזכורות ב-SMS",
+          value: sms,
+          quote: sms,
+          kind: "stated",
+        },
+      ],
+      nextQuestion: {
+        topic: "reminder-automation",
+        topicLabel: "אופן שליחת תזכורות",
+        question: "האם לשלוח תזכורות ב-SMS באופן אוטומטי?",
+        choices: [],
+      },
+    },
+    update
+  )
+  const smsId = replayProjectSession(messages).state.items.find(
+    ({ value }) => value === sms
+  ).id
+  record({
+    changes: [
+      {
+        itemId: smsId,
+        value: whatsapp,
+        label: "שליחת תזכורות ב-SMS",
+        quote: update,
+        priorQuote: "SMS",
+      },
+    ],
+  })
+  const session = replayProjectSession(messages)
+  const bookingId = session.state.items.find(
+    ({ value }) => value === booking
+  ).id
+  const decisions = [
+    {
+      afterOperationId: session.lastToolOperationId,
+      operation: {
+        version: 1,
+        projectId: "clinic",
+        id: "decision:confirm-booking",
+        baseRevision: session.state.revision,
+        type: "confirm",
+        itemId: bookingId,
+      },
+    },
+  ]
+  const { state, validDecisions } = replayProjectSession(messages, decisions)
+  assert.equal(validDecisions, true)
+  const bookingIssue = state.issues.find(
+    ({ topic }) => topic === "booking-channel"
+  )
+  assert.equal(bookingIssue.status, "answered")
+  assert.equal(bookingIssue.answer, undefined)
+  assert.equal(
+    state.issues.find(({ topic }) => topic === "reminder-automation").status,
+    "unknown"
+  )
+  assert.ok(state.evidence.some(({ quote }) => quote.includes(sms)))
+
+  // A saved journal from before the fix may still have the raw answer field.
+  const storedState = {
+    ...state,
+    issues: state.issues.map((issue) =>
+      issue === bookingIssue
+        ? {
+            ...issue,
+            answer: {
+              value: `${booking}. ${sms}.`,
+              evidenceIds: issue.evidenceIds,
+            },
+          }
+        : issue
+    ),
+  }
+  const input = { state: storedState, profile: "generic", description }
+  const { facts } = projectBriefFacts(input)
+  assert.equal(facts.find(({ key }) => key === "D0").authority, "context")
+  assert.deepEqual(
+    facts
+      .filter(({ authority }) => authority === "confirmed")
+      .map(({ text }) => text),
+    [booking]
+  )
+  assert.equal(facts.find(({ text }) => text === whatsapp).basis, "stated")
+  assert.doesNotMatch(JSON.stringify(facts), /SMS|עוד לא החלטתי/)
+
+  const fetchStub = t.mock.method(
+    globalThis,
+    "fetch",
+    async (_url, options) => {
+      assert.doesNotMatch(options.body, /SMS|עוד לא החלטתי/)
+      return Response.json({
+        candidates: [
+          {
+            content: {
+              role: "model",
+              parts: [
+                {
+                  text: JSON.stringify({
+                    title: "אפיון תורים למרפאה",
+                    backgroundParagraphs: [],
+                    sections: [],
+                    acceptanceStatus: "not_defined",
+                    unconfirmedProposals: [],
+                    unresolvedDecisions: [],
+                    notApplicableDecisions: [],
+                  }),
+                },
+              ],
+            },
+            finishReason: "STOP",
+          },
+        ],
+      })
+    }
+  )
+  const synthesized = await synthesizeProjectBrief({
+    input,
+    apiKey: "offline-test-key",
+  })
+  assert.equal(fetchStub.mock.callCount(), 1)
+  assert.equal(synthesized.mode, "ai")
+  assert.equal(synthesized.fallback, false)
+  assert.ok(synthesized.traceability.some(({ status }) => status === "context"))
+  for (const markdown of [
+    synthesized.markdown,
+    buildCanonicalProjectBrief(input),
+  ]) {
+    assert.match(markdown, /לקבוע תור בעצמם באינטרנט/)
+    assert.match(markdown, /תזכורות בוואטסאפ בלבד/)
+    assert.match(markdown, /אופן שליחת תזכורות/)
+    assert.doesNotMatch(markdown, /SMS|עוד לא החלטתי/)
+  }
+})
+
 test("non-software event project adapts sections and respects deferred, unknown, and N/A decisions", () => {
   const { description, state } = buildCommunityEventFixtureState()
   const md = buildCanonicalProjectBrief({ state, profile: "event", description })
@@ -651,6 +859,69 @@ test("POST /api/brief enforces Gemini model guard, runs one bounded call, and fa
   assert.equal(okBody.fallback, false)
   assert.match(okBody.markdown, /הדיירים ימשיכו להתגורר בדירה במהלך השיפוץ/)
   assert.doesNotMatch(okBody.markdown, /D0|I1|legacy:|## מקורות/)
+})
+
+test("brief rejection logs distinguish citation failures without logging client or model text", async (t) => {
+  const { synthesizeProjectBrief } = await loadWorkspaceModule("../lib/brief-synthesis.ts")
+  const previous = process.env.PLANIQ_DEBUG_LOGS
+  process.env.PLANIQ_DEBUG_LOGS = "1"
+  t.after(() => {
+    if (previous === undefined) delete process.env.PLANIQ_DEBUG_LOGS
+    else process.env.PLANIQ_DEBUG_LOGS = previous
+  })
+  const info = t.mock.method(console, "info", () => {})
+  const warn = t.mock.method(console, "warn", () => {})
+  const input = {
+    state: buildBarbershopFixtureState(),
+    profile: "software",
+    description: "private-opening-sentinel",
+  }
+  const proposalKey = projectBriefFacts(input).facts.find(({ authority }) => authority === "proposed").key
+  const keys = [proposalKey, "private-key"]
+  const fetchStub = t.mock.method(globalThis, "fetch", async () => Response.json({
+    candidates: [{
+      content: { role: "model", parts: [{ text: JSON.stringify({
+        title: "מסמך",
+        backgroundParagraphs: [],
+        sections: [{
+          kind: "requirements", title: "דרישות", layout: "list",
+          items: [{ text: "private-draft-sentinel", sourceKeys: [keys.shift()] }],
+        }],
+        acceptanceStatus: "not_defined",
+        unconfirmedProposals: [],
+        unresolvedDecisions: [],
+        notApplicableDecisions: [],
+      }) }] },
+      finishReason: "STOP",
+    }],
+    usageMetadata: { promptTokenCount: 90, candidatesTokenCount: 10, totalTokenCount: 100 },
+  }))
+  for (const trigger of ["open_review", "regenerate"]) {
+    const result = await synthesizeProjectBrief({ input, apiKey: "offline-key-sentinel", trigger })
+    assert.equal(result.fallbackReason, "authority_violation")
+  }
+  assert.equal(fetchStub.mock.callCount(), 2)
+  assert.equal(info.mock.callCount(), 2)
+  assert.equal(warn.mock.callCount(), 2)
+  const parseLog = (call) => {
+    const [line] = call.arguments
+    assert.doesNotMatch(line, /private-|offline-key-sentinel/)
+    return JSON.parse(line.slice(line.indexOf("{")))
+  }
+  const started = info.mock.calls.map(parseLog)
+  const failed = warn.mock.calls.map(parseLog)
+  assert.deepEqual(failed.map(({ requestId }) => requestId), started.map(({ requestId }) => requestId))
+  assert.notEqual(failed[0].requestId, failed[1].requestId)
+  assert.deepEqual(failed.map(({ trigger }) => trigger), ["open_review", "regenerate"])
+  assert.deepEqual(failed[0].diagnostic, {
+    part: "section", section: 1, kind: "requirements", entry: 1,
+    violation: "disallowed_authority", allowedAuthorities: ["confirmed", "stated"],
+    unknownKeyCount: 0, cited: [{ key: proposalKey, authority: "proposed" }],
+  })
+  assert.equal(failed[0].inputTokens, 90)
+  assert.equal(failed[1].diagnostic.violation, "unknown_source_key")
+  assert.equal(failed[1].diagnostic.unknownKeyCount, 1)
+  assert.deepEqual(failed[1].diagnostic.cited, [])
 })
 
 test("canonical Markdown renders mixed-language input safely without HTML injection or broken tables", () => {

@@ -279,6 +279,128 @@ test("one structured generation per turn preserves a real questionnaire continua
   assert.equal(replies.length, 0)
 })
 
+test("discovery sends completed and deferred coverage and selects an independent alternative after a repeated topic", async (t) => {
+  setupProduction(t)
+  const post = await loadChatRoute()
+  const primary = {
+    topic: "appointment_scheduling",
+    topicLabel: "כללי קביעת תורים",
+    question: "איך קובעים תורים?",
+    choices: [],
+  }
+  const alternative = {
+    topic: "staff_availability",
+    topicLabel: "זמינות המטפלים",
+    question: "איך נקבעת הזמינות של כל מטפל?",
+    choices: [],
+  }
+  let turnNumber = 0
+  const fetchStub = t.mock.method(globalThis, "fetch", async (url, options) => {
+    assert.equal(String(url), modelUrl)
+    const { contents } = JSON.parse(options.body)
+    const context = JSON.parse(contents[0].parts[0].text)
+    turnNumber += 1
+    if (turnNumber === 1) {
+      assert.ok(
+        context.topicCoverage.some(({ status }) => status === "unasked")
+      )
+      return gemini(
+        modelTurn({
+          unresolvedDecisions: [
+            "האם צריך חיבור ליומן חיצוני?",
+            "מי מאשר שינוי בתורים?",
+          ],
+          nextQuestion: primary,
+        })
+      )
+    }
+    const statuses = context.exploredTopics.map(({ status }) => status)
+    assert.ok(
+      statuses.includes("answered"),
+      JSON.stringify(context.exploredTopics)
+    )
+    assert.ok(
+      statuses.includes("unknown"),
+      JSON.stringify(context.exploredTopics)
+    )
+    assert.ok(
+      statuses.includes("deferred"),
+      JSON.stringify(context.exploredTopics)
+    )
+    assert.ok(
+      context.exploredTopics.some(
+        ({ topic, status }) => topic === primary.topic && status === "answered"
+      )
+    )
+    return gemini(
+      modelTurn({
+        nextQuestion: primary,
+        alternativeQuestion: alternative,
+      })
+    )
+  })
+
+  const first = await readTurn(await post(request()))
+  const firstQuestion = first.parts.findLast(
+    (part) => part.type === "tool-ask_user"
+  )
+  firstQuestion.state = "output-available"
+  firstQuestion.output = [
+    { question: primary.question, answer: "המזכירה קובעת לפי יומן אישי" },
+  ]
+  const update = first.parts.findLast(
+    (part) => part.type === "tool-update_project_state"
+  )
+  assert.ok(firstQuestion?.input.issueId)
+  assert.ok(update?.output?.operationId)
+  const initialSession = replayProjectSession([intake, first])
+  const decisionIssue = initialSession.state.issues.find(
+    ({ description }) => description === "האם צריך חיבור ליומן חיצוני?"
+  )
+  const unknownIssue = initialSession.state.issues.find(
+    ({ description }) => description === "מי מאשר שינוי בתורים?"
+  )
+  assert.ok(decisionIssue && unknownIssue)
+  // Local decisions are anchored immediately after the discovery operation,
+  // before replay applies the questionnaire answer from this assistant turn.
+  let revision = initialSession.state.revision - 1
+  const projectDecisions = [
+    {
+      afterOperationId: update.output.operationId,
+      operation: {
+        version: 1,
+        projectId: initialSession.state.projectId,
+        id: "decision:mark-question-unknown",
+        baseRevision: revision++,
+        type: "set-issue-status",
+        issueId: decisionIssue.id,
+        status: "unknown",
+      },
+    },
+    {
+      afterOperationId: update.output.operationId,
+      operation: {
+        version: 1,
+        projectId: initialSession.state.projectId,
+        id: "decision:defer-calendar-decision",
+        baseRevision: revision,
+        type: "set-issue-status",
+        issueId: unknownIssue.id,
+        status: "deferred",
+      },
+    },
+  ]
+  const second = await readTurn(
+    await post(request([intake, first], { projectDecisions })),
+    first
+  )
+  const asked = second.parts.findLast((part) => part.type === "tool-ask_user")
+  assert.deepEqual(asked.input.questions, [
+    { question: alternative.question, choices: [] },
+  ])
+  assert.equal(fetchStub.mock.callCount(), 2)
+})
+
 test("legacy signed questionnaire history remains usable as plain context", async (t) => {
   setupProduction(t)
   const post = await loadChatRoute()
@@ -332,6 +454,27 @@ test("legacy signed questionnaire history remains usable as plain context", asyn
     { question: "איך המטבח ישמש בזמן השיפוץ?", choices: [] },
   ])
   assert.equal(fetchStub.mock.callCount(), 1)
+})
+
+test("a wrap-up logs that Gemini supplied no candidate without recording the conversation", async (t) => {
+  setupProduction(t)
+  const previous = process.env.PLANIQ_DEBUG_LOGS
+  process.env.PLANIQ_DEBUG_LOGS = "1"
+  t.after(() => {
+    if (previous === undefined) delete process.env.PLANIQ_DEBUG_LOGS
+    else process.env.PLANIQ_DEBUG_LOGS = previous
+  })
+  const post = await loadChatRoute()
+  const info = t.mock.method(console, "info", () => {})
+  const fetchStub = t.mock.method(globalThis, "fetch", async () => gemini(modelTurn()))
+  await readTurn(await post(request()))
+  assert.equal(fetchStub.mock.callCount(), 1)
+  const [line] = info.mock.calls[0].arguments
+  assert.match(line, /discovery\.turn/)
+  assert.doesNotMatch(line, new RegExp(opening))
+  const log = JSON.parse(line.slice(line.indexOf("{")))
+  assert.equal(log.questionOutcome, "no_question_proposed")
+  assert.equal(log.questionCandidates, 0)
 })
 
 test("invalid requests fail before Gemini, and a summary request does not ask another question", async (t) => {

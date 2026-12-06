@@ -36,6 +36,15 @@ const recentAnswerLimit = 3
 const answerLengthLimit = 2400
 
 // Keep the provider schema simple. The application validates limits and evidence.
+const discoveryQuestionWireSchema = z.object({
+  issueId: z.string().optional(),
+  topic: z.string().optional(),
+  topicLabel: z.string().optional(),
+  question: z.string(),
+  choices: z.array(z.string()),
+  revisitQuote: z.string().optional(),
+})
+
 const discoveryWireSchema = z.object({
   facts: z.array(
     z.object({
@@ -48,6 +57,7 @@ const discoveryWireSchema = z.object({
   changes: z.array(
     z.object({
       itemId: z.string(),
+      label: z.string().optional(),
       value: z.string(),
       quote: z.string(),
       priorQuote: z.string().optional(),
@@ -55,13 +65,8 @@ const discoveryWireSchema = z.object({
   ),
   ambiguities: z.array(z.string()),
   unresolvedDecisions: z.array(z.string()),
-  nextQuestion: z
-    .object({
-      issueId: z.string().optional(),
-      question: z.string(),
-      choices: z.array(z.string()),
-    })
-    .nullable(),
+  nextQuestion: discoveryQuestionWireSchema.nullable(),
+  alternativeQuestion: discoveryQuestionWireSchema.nullable().optional(),
 })
 
 function promptContext(
@@ -103,12 +108,40 @@ function promptContext(
           ({ id, status }) => id === lastDecision.issueId && status === "open"
         )
       : undefined
+  const issueStatus = (issue: { kind: string; status: string }) =>
+    issue.kind === "conflict" && issue.status === "open"
+      ? "conflicting"
+      : issue.status
+  const topicCoverage = discoveryTopics(profile).map(({ topic, question }) => {
+    const issue = session.state.issues.findLast(
+      (candidate) =>
+        candidate.topic === topic && candidate.status !== "invalidated"
+    )
+    return {
+      topic,
+      status: issue ? issueStatus(issue) : "unasked",
+      ...(issue?.status === "open" ? { issueId: issue.id } : {}),
+      question: issue?.description ?? question,
+    }
+  })
+  const exploredTopics = session.state.issues
+    .filter(({ status }) => status !== "invalidated")
+    .slice(-12)
+    .map(({ id, topic, kind, status, description, answer }) => ({
+      id,
+      topic,
+      kind,
+      status: issueStatus({ kind, status }),
+      description,
+      ...(answer ? { answer: answer.value } : {}),
+    }))
   return {
     project:
       latest?.text === description
         ? undefined
         : description.slice(0, answerLengthLimit),
-    domainTopics: discoveryTopics(profile).map(({ topic }) => topic),
+    topicCoverage,
+    exploredTopics,
     previousAnswers: recent.slice(0, -1),
     latestAnswer: recent.at(-1),
     currentFacts: session.state.items
@@ -119,15 +152,6 @@ function promptContext(
         value,
         status,
         basis,
-      })),
-    decisions: session.state.issues
-      .filter(({ status }) => status !== "answered" && status !== "invalidated")
-      .slice(-12)
-      .map(({ id, description, kind, status }) => ({
-        id,
-        description,
-        kind,
-        status,
       })),
     reopened: reopened
       ? { id: reopened.id, description: reopened.description }
@@ -252,37 +276,76 @@ export async function POST(req: Request) {
           writer.write({ type: "abort" })
           return
         }
-        const next =
+        const normalizeCandidate = (
+          candidate:
+            | (typeof output.nextQuestion & {})
+            | NonNullable<typeof output.alternativeQuestion>
+            | null
+            | undefined
+        ) => {
+          if (!candidate) return null
+          const referencedIssue = session.state.issues.find(
+            ({ id, status }) =>
+              id === candidate.issueId && status !== "invalidated"
+          )
+          const issue =
+            referencedIssue?.status === "open" ? referencedIssue : undefined
+          const isReopened = candidate.issueId === context.reopened?.id
+          const normalized = {
+            ...candidate,
+            issueId:
+              isReopened ||
+              (referencedIssue && (candidate.revisitQuote || !candidate.topic))
+                ? referencedIssue?.id
+                : issue?.id,
+            question: buildFallbackQuestion({
+              kind: issue?.kind ?? "gap",
+              description: candidate.question,
+            }),
+            choices: focusedQuestionSchema.safeParse(candidate).success
+              ? candidate.choices
+              : [],
+          }
+          return normalized
+        }
+        const nextQuestion = normalizeCandidate(
           output.nextQuestion ??
-          (context.reopened && {
-            issueId: context.reopened.id,
-            question: context.reopened.description,
-            choices: [],
-          })
-        const nextQuestion = next
-          ? {
-              issueId:
-                context.reopened?.id ??
-                session.state.issues.find(
-                  ({ id, status }) => id === next.issueId && status === "open"
-                )?.id,
-              question: buildFallbackQuestion({
-                kind: "gap",
-                description: next.question,
-              }),
-              choices: focusedQuestionSchema.safeParse(next).success
-                ? next.choices
-                : [],
-            }
-          : null
-        const turn = discoveryTurnSchema.parse({ ...output, nextQuestion })
-        const toolCallId = `discovery-turn:${crypto.randomUUID()}`
-        const { operationId, accepted, focusIssueId } = applyDiscoveryTurn(
-          session,
-          turn,
-          toolCallId
+            (context.reopened && {
+              issueId: context.reopened.id,
+              topic: session.state.issues.find(
+                ({ id }) => id === context.reopened?.id
+              )?.topic,
+              topicLabel: context.reopened.description,
+              question: context.reopened.description,
+              choices: [],
+            })
         )
-        if (!accepted) throw new Error("Discovery turn could not be recorded.")
+        const alternativeQuestion = normalizeCandidate(
+          output.alternativeQuestion
+        )
+        const turn = discoveryTurnSchema.parse({
+          ...output,
+          nextQuestion,
+          alternativeQuestion,
+        })
+        const toolCallId = `discovery-turn:${crypto.randomUUID()}`
+        const {
+          operationId,
+          accepted,
+          focusIssueId,
+          question: selectedQuestion,
+        } = applyDiscoveryTurn(session, turn, toolCallId)
+        const questionCandidates = Number(Boolean(nextQuestion)) + Number(Boolean(alternativeQuestion))
+        const diagnostic = {
+          inputTokens: usage.inputTokens,
+          outputTokens: usage.outputTokens,
+          questionCandidates,
+          reopened: Boolean(context.reopened),
+        }
+        if (!accepted) {
+          logEvent("warn", "discovery.turn.rejected", diagnostic)
+          throw new Error("Discovery turn could not be recorded.")
+        }
         writer.write({
           type: "tool-input-available",
           toolName: "update_project_state",
@@ -300,14 +363,14 @@ export async function POST(req: Request) {
             ({ id }) => id === focusIssueId
           )
           const question =
-            turn.nextQuestion?.question ??
+            selectedQuestion?.question ??
             buildFallbackQuestion(
               focusedIssue ?? {
                 kind: "conflict",
                 description: "",
               }
             )
-          const choices = turn.nextQuestion?.choices ?? []
+          const choices = selectedQuestion?.choices ?? []
           writer.write({
             type: "tool-input-available",
             toolName: "ask_user",
@@ -321,9 +384,11 @@ export async function POST(req: Request) {
           writeText(wrapUp)
         }
         logEvent("info", "discovery.turn", {
-          inputTokens: usage.inputTokens,
-          outputTokens: usage.outputTokens,
+          ...diagnostic,
           hasQuestion: Boolean(focusIssueId),
+          questionOutcome: focusIssueId
+            ? selectedQuestion ? "candidate_selected" : "conflict_selected"
+            : questionCandidates ? "no_eligible_candidate" : "no_question_proposed",
         })
       }
       writer.write({ type: "finish-step" })

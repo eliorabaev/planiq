@@ -17,6 +17,7 @@ const briefRequestSchema = z.object({
   messages: z.unknown(),
   projectDecisions: z.unknown().optional(),
   pendingQuestions: z.array(z.string().trim().min(1).max(600)).max(8).optional(),
+  trigger: z.enum(["open_review", "regenerate"]).optional(),
 })
 
 function extractFirstUserDescription(messages: readonly ChatUIMessage[]) {
@@ -97,6 +98,7 @@ export async function POST(req: Request) {
     },
     apiKey: process.env.GEMINI_API_KEY,
     signal: req.signal,
+    trigger: parsedBody.data.trigger,
   })
 
   return Response.json({

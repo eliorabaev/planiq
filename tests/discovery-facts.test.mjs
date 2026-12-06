@@ -407,7 +407,9 @@ test("a meaningful prior quote can ground an explicit partial replacement", () =
     description: opening,
   })
   assert.doesNotMatch(JSON.stringify(projection.facts), /SMS/)
-  assert.ok(smsSession.state.evidence.some(({ quote }) => quote.includes("SMS")))
+  assert.ok(
+    smsSession.state.evidence.some(({ quote }) => quote.includes("SMS"))
+  )
 })
 
 test("replacing a proposal does not invalidate a confirmed dependent item", () => {
@@ -556,4 +558,86 @@ test("exact unknown and UI action replies are filtered without losing the next q
     session.state.issues.find(({ id }) => id === result.focusIssueId)?.status,
     "open"
   )
+})
+
+test("a stopped topic can return through fresh evidence or an explicit human reopen", () => {
+  const session = newSession()
+  const question = {
+    topic: "occupancy",
+    topicLabel: "מגורים במהלך העבודה",
+    question: "האם הדיירים יישארו בדירה בזמן העבודות?",
+    choices: [],
+  }
+  const turn = {
+    facts: [],
+    changes: [],
+    ambiguities: [],
+    unresolvedDecisions: [],
+    nextQuestion: question,
+  }
+  const first = applyDiscoveryTurn(session, turn, "coverage-occupancy")
+  assert.ok(first.focusIssueId)
+  const resolve = (id, status) => {
+    session.state = accepted(
+      applyHumanProjectOperation(
+        session.state,
+        {
+          version: 1,
+          projectId,
+          id: `decision:${status}`,
+          baseRevision: session.state.revision,
+          type: "set-issue-status",
+          issueId: id,
+          status,
+        },
+        { projectId, sources: session.sources }
+      )
+    )
+  }
+  resolve(first.focusIssueId, "deferred")
+  const repeat = {
+    ...turn,
+    nextQuestion: {
+      ...question,
+      issueId: first.focusIssueId,
+      question: "היכן יגורו הדיירים בזמן השיפוץ?",
+    },
+  }
+  assert.equal(
+    applyDiscoveryTurn(session, repeat, "coverage-repeat").focusIssueId,
+    null
+  )
+
+  const latest = "הדירה החלופית כבר לא זמינה"
+  session.sources.push({
+    type: "user-text",
+    messageId: "discovery-fresh",
+    partIndex: 0,
+    text: latest,
+  })
+  const changed = applyDiscoveryTurn(
+    session,
+    {
+      ...repeat,
+      nextQuestion: { ...repeat.nextQuestion, revisitQuote: latest },
+    },
+    "coverage-fresh"
+  )
+  assert.ok(changed.focusIssueId)
+  assert.notEqual(changed.focusIssueId, first.focusIssueId)
+  assert.equal(
+    session.state.issues.find(({ id }) => id === first.focusIssueId).status,
+    "deferred"
+  )
+  resolve(changed.focusIssueId, "unknown")
+  resolve(changed.focusIssueId, "open")
+  const reopened = applyDiscoveryTurn(
+    session,
+    {
+      ...repeat,
+      nextQuestion: { ...repeat.nextQuestion, issueId: changed.focusIssueId },
+    },
+    "coverage-reopened"
+  )
+  assert.equal(reopened.focusIssueId, changed.focusIssueId)
 })
