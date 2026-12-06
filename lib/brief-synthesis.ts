@@ -113,9 +113,8 @@ export const aiBriefDraftSchema = z.object({
         sourceKeys: sourceKeysSchema,
       })
     )
-    .min(1)
     .max(3),
-  sections: z.array(aiBriefSectionSchema).min(1).max(10),
+  sections: z.array(aiBriefSectionSchema).max(10),
   acceptanceStatus: z.enum(["defined", "not_defined"]),
   acceptanceEmptyNotice: z.string().trim().min(1).max(300).optional(),
   unconfirmedProposals: z
@@ -166,6 +165,8 @@ const BRIEF_SYNTHESIS_PROMPT = `אתם כותבי מסמכי אפיון ודרי
 6. שמרו על סמכות הנתונים ללא פשרות:
    - השתמשו ב-description, confirmedItems ו-answeredQuestions בלבד ב-backgroundParagraphs וב-sections.
    - פריטים מ-proposedItems אינם מאושרים — הציגו אותם אך ורק ב-unconfirmedProposals בניסוח תמציתי המבהיר מה ממתין לאישור.
+   - basis="stated" פירושו שהערך תואם ציטוט ישיר, אך עדיין נדרש אישור; basis="interpretation" הוא פרשנות בלבד. שמרו על ההבחנה בתוך unconfirmedProposals.
+   - אם אין פריטים מאושרים או תיאור מקור, השאירו backgroundParagraphs ריק. אל תשתמשו בהצעות או בשאלות פתוחות כדי למלא רקע או סעיפים.
    - נסחו כל פריט מ-unresolvedIssues ב-unresolvedDecisions וכל פריט מ-notApplicableIssues ב-notApplicableDecisions כתיאור נושא מקצועי ותמציתי בעברית (ולא כנוסח השאלה הגולמית).
 7. מניעת סתירות בשלמות האפיון (completenessNote):
    - נושא שמופיע ב-notApplicableIssues הוחרג במפורש — לעולם אל תציגו אותו כנושא חסר, פתוח או דרוש להשלמה ב-completenessNote או ב-unresolvedDecisions.
@@ -241,10 +242,11 @@ function buildPromptPayload(
       })),
     proposedItems: projection.facts
       .filter(({ authority }) => authority === "proposed")
-      .map(({ key, label, text, grounded, quotes }) => ({
+      .map(({ key, label, text, basis, grounded, quotes }) => ({
         sourceKey: key,
         label: label ?? "",
         value: text,
+        basis: basis ?? "interpretation",
         grounded,
         quotes,
       })),
@@ -286,7 +288,9 @@ function makeEntry(
   return {
     ...fields,
     sourceRefs: facts.map(({ sourceRef }) => sourceRef),
-    evidenceIds: [...new Set(facts.flatMap(({ evidenceIds }) => evidenceIds))].sort(),
+    evidenceIds: [
+      ...new Set(facts.flatMap(({ evidenceIds }) => evidenceIds)),
+    ].sort(),
   }
 }
 
@@ -300,8 +304,7 @@ export function validateAndBuildSynthesizedBrief(
   input: CanonicalBriefInput,
   projection = projectBriefFacts(input)
 ):
-  | { ok: true; artifact: ProjectBriefArtifact }
-  | { ok: false; reason: string } {
+  { ok: true; artifact: ProjectBriefArtifact } | { ok: false; reason: string } {
   const { byKey, facts } = projection
   const covered = new Set<string>()
 
@@ -311,7 +314,8 @@ export function validateAndBuildSynthesizedBrief(
     extra?: string
   ) => {
     if (leakedMetadataPattern.test(text)) return "metadata_leak_detected"
-    if (extra && leakedMetadataPattern.test(extra)) return "metadata_leak_detected"
+    if (extra && leakedMetadataPattern.test(extra))
+      return "metadata_leak_detected"
     if (hasUngroundedNumbers(text, cited)) return "ungrounded_number"
     return undefined
   }
@@ -354,7 +358,9 @@ export function validateAndBuildSynthesizedBrief(
     }
   }
 
-  const confirmedFacts = facts.filter(({ authority }) => authority === "confirmed")
+  const confirmedFacts = facts.filter(
+    ({ authority }) => authority === "confirmed"
+  )
   const missingConfirmed = confirmedFacts.filter(
     ({ key }) => key !== "D0" && !covered.has(key)
   )
@@ -379,7 +385,9 @@ export function validateAndBuildSynthesizedBrief(
     }
     const err = checkCleanText(prop.text, cited)
     if (err) return { ok: false, reason: err }
-    const proposedCited = cited.filter(({ authority }) => authority === "proposed")
+    const proposedCited = cited.filter(
+      ({ authority }) => authority === "proposed"
+    )
     for (const fact of proposedCited) covered.add(fact.key)
     proposals.push(
       makeEntry(cited, {
@@ -437,7 +445,9 @@ export function validateAndBuildSynthesizedBrief(
     if (fact.authority === "proposed") {
       proposals.push(deterministicEntryForFact(fact, input.profile))
     } else if (fact.authority === "not_applicable") {
-      notApplicableDecisions.push(deterministicEntryForFact(fact, input.profile))
+      notApplicableDecisions.push(
+        deterministicEntryForFact(fact, input.profile)
+      )
     } else if (unresolvedAuthorities.has(fact.authority)) {
       unresolvedDecisions.push(deterministicEntryForFact(fact, input.profile))
     }
@@ -537,7 +547,10 @@ export async function synthesizeProjectBrief({
   }
 
   const startedAt = Date.now()
-  const fallbackWith = (reason: string, error?: string): ProjectBriefArtifact => {
+  const fallbackWith = (
+    reason: string,
+    error?: string
+  ): ProjectBriefArtifact => {
     logEvent("warn", "brief.synthesis.fallback", {
       profile: input.profile,
       reason,

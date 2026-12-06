@@ -106,6 +106,7 @@ export type CanonicalFact = {
   evidenceIds: readonly string[]
   quotes: readonly string[]
   grounded: boolean
+  basis?: "stated" | "interpretation"
   topic?: string
   label?: string
   question?: string
@@ -299,6 +300,28 @@ function isLegacyUnknownIssue(issue: ProjectIssue) {
   )
 }
 
+function activeProjectDescription({
+  state,
+  description: rawDescription,
+}: Pick<CanonicalBriefInput, "state" | "description">) {
+  const description = rawDescription?.trim() ?? ""
+  if (!description) return ""
+  const hasSupersededOpeningClaim =
+    state.journal.some(({ operation }) => operation.type === "discovery") &&
+    state.items.some((item) => {
+      if (item.status !== "invalidated") return false
+      return item.evidenceIds.some((id) => {
+        const evidence = state.evidence.find((entry) => entry.id === id)
+        return (
+          evidence?.type === "user-text" &&
+          evidence.messageId === state.projectId &&
+          description.includes(evidence.quote)
+        )
+      })
+    })
+  return hasSupersededOpeningClaim ? "" : description
+}
+
 function stripQuestionBoilerplate(text: string) {
   return (
     text
@@ -309,7 +332,10 @@ function stripQuestionBoilerplate(text: string) {
         /^(?:כעת\s+)?(?:נדרש|צריך|יש)\s+(?:לאפיין|להגדיר|לברר|לקבוע)\s+(?:את\s+)?/u,
         ""
       )
-      .replace(/^(?:האם\s+(?:נדרש|נדרשת|יש\s+צורך\s+ב)|איך\s+(?:תנוהל|ייקבע|תתבצע))\s+/u, "")
+      .replace(
+        /^(?:האם\s+(?:נדרש|נדרשת|יש\s+צורך\s+ב)|איך\s+(?:תנוהל|ייקבע|תתבצע))\s+/u,
+        ""
+      )
       .replace(/[?؟.]+$/u, "")
       .trim() || text.trim()
   )
@@ -330,7 +356,8 @@ function deriveProjectTitle(description?: string) {
     .replace(/\s+לעסק\s+שלי$/u, "")
     .trim()
   if (!subject || subject.length < 4) return undefined
-  const bounded = subject.length > 65 ? `${subject.slice(0, 62).trim()}…` : subject
+  const bounded =
+    subject.length > 65 ? `${subject.slice(0, 62).trim()}…` : subject
   return `אפיון ${bounded}`
 }
 
@@ -422,7 +449,7 @@ export function projectBriefFacts({
     byKey.set(fact.key, fact)
   }
 
-  const trimmedDescription = description?.trim() ?? ""
+  const trimmedDescription = activeProjectDescription({ state, description })
   if (trimmedDescription) {
     push({
       key: "D0",
@@ -454,8 +481,11 @@ export function projectBriefFacts({
       authority: item.status === "confirmed" ? "confirmed" : "proposed",
       sourceRef: { kind: "item", id: item.id },
       evidenceIds,
-      quotes: quotesFor(evidenceIds),
+      // Discovery values are already atomic. The original evidence remains in
+      // state for traceability and can include the text of a superseded value.
+      quotes: item.basis ? [] : quotesFor(evidenceIds),
       grounded: evidenceIds.length > 0,
+      basis: item.basis,
       topic,
       label: item.label,
       text: item.value,
@@ -564,11 +594,19 @@ export function deterministicEntryForFact(
   profile: DiscoveryProfile
 ): BriefEntry {
   const topicLabel = fact.topic
-    ? (topicMeta[fact.topic]?.label ?? resolveSection(fact.topic, profile).title)
+    ? (topicMeta[fact.topic]?.label ??
+      resolveSection(fact.topic, profile).title)
     : undefined
   if (fact.authority === "proposed") {
     return {
-      text: fact.label ? `${fact.label}: ${fact.text}` : fact.text,
+      text:
+        fact.basis === "stated"
+          ? `נמסר במפורש: ${fact.label ? `${fact.label}: ` : ""}${fact.text}`
+          : fact.basis === "interpretation"
+            ? `פרשנות מהשיחה: ${fact.label ? `${fact.label}: ` : ""}${fact.text}`
+            : fact.label
+              ? `${fact.label}: ${fact.text}`
+              : fact.text,
       grounded: fact.grounded,
       sourceRefs: [fact.sourceRef],
       evidenceIds: fact.evidenceIds,
@@ -576,7 +614,8 @@ export function deterministicEntryForFact(
   }
   if (fact.authority !== "confirmed") {
     return {
-      label: fact.sourceRef.kind === "pending-question" ? "המשך אפיון" : topicLabel,
+      label:
+        fact.sourceRef.kind === "pending-question" ? "המשך אפיון" : topicLabel,
       text: fact.text,
       status: fact.authority,
       sourceRefs: [fact.sourceRef],
@@ -707,7 +746,9 @@ export function buildDeterministicStructuredBrief(
 
     const { kind, title } = resolveSection(fact.topic ?? "", profile)
     if (kind === "acceptance") hasAcceptanceCriteria = true
-    sectionFor(kind, title).entries.push(deterministicEntryForFact(fact, profile))
+    sectionFor(kind, title).entries.push(
+      deterministicEntryForFact(fact, profile)
+    )
   }
 
   const sectionOrder: BriefSectionKind[] = [
@@ -749,7 +790,7 @@ export function buildDeterministicStructuredBrief(
   }
 
   return {
-    title: deriveProjectTitle(input.description),
+    title: deriveProjectTitle(activeProjectDescription(input)),
     completenessNote: buildCompletenessNote({
       hasAcceptanceCriteria,
       hasBusinessObjective,
@@ -803,7 +844,9 @@ export function renderStructuredBrief(
     })
   }
   if (spec.completenessNote?.trim()) {
-    bgLines.push(`**הערת שלמות:** ${escapeClientMarkdown(spec.completenessNote)}`)
+    bgLines.push(
+      `**הערת שלמות:** ${escapeClientMarkdown(spec.completenessNote)}`
+    )
   }
   if (bgLines.length) {
     blocks.push(`## רקע ומטרת הפרויקט\n\n${bgLines.join("\n\n")}`)
@@ -813,7 +856,9 @@ export function renderStructuredBrief(
     const parts = [`## ${escapeClientMarkdown(section.title)}`]
     if (section.entries.length === 0) {
       if (section.emptyNotice?.trim()) {
-        parts.push(escapeClientMarkdown(section.emptyNotice, { blockStart: true }))
+        parts.push(
+          escapeClientMarkdown(section.emptyNotice, { blockStart: true })
+        )
         blocks.push(parts.join("\n\n"))
       }
       continue
@@ -852,7 +897,9 @@ export function renderStructuredBrief(
           evidenceIds: entry.evidenceIds,
         })
         const detail = escapeClientMarkdown(entry.text)
-        const label = entry.label?.trim() ? escapeClientMarkdown(entry.label) : ""
+        const label = entry.label?.trim()
+          ? escapeClientMarkdown(entry.label)
+          : ""
         if (humanId && label) return `- **${humanId} · ${label}:** ${detail}`
         if (humanId) return `- **${humanId}:** ${detail}`
         if (label) return `- **${label}:** ${detail}`
