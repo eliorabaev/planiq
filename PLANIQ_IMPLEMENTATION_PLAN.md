@@ -207,6 +207,14 @@ Phase 3.2 passed `npm test` (19 tests including all 11 existing regressions), `n
 
 One authorized live smoke with a fictional renovation project made two requests to `gemini-3.5-flash-lite`. Both returned HTTP 200 with one visible question and no stream errors. The second request contained the answered questionnaire and two signature-bearing parts. The second stream contained state-tool updates and a next question, so the Phase 1 empty-continuation observation did not recur in this sample. The final conflict citation change was verified offline. Production build verification remains blocked. Turbopack hit a sandbox port-binding restriction and the webpack fallback failed while parsing TypeScript's `--showConfig` output.
 
+#### Phase 3 focused correction — Discovery question-selection, wrap-up gating & diagnostics (2026-12-05)
+
+- [x] **3.3 — Surface eligible curated gaps before question formulation, gate wrap-up, add bounded recovery & safe diagnostics.** Updated [lib/domain-profiles.ts](lib/domain-profiles.ts) (`eligibleCuratedGaps`, skipping invalidated issues in `draftDiscoveryGaps`, and treating confirmed/human-corrected items without `evidenceIds` as addressed), [lib/discovery-prompt.ts](lib/discovery-prompt.ts), [lib/project-state.ts](lib/project-state.ts) (`applyChatProposalWithDiagnostics`), [tools/update_project_state.ts](tools/update_project_state.ts), [tools/index.ts](tools/index.ts), and [app/api/chat/route.ts](app/api/chat/route.ts). Eligible curated gaps now enter `prepareStep` (gated by `!summaryRequested`) so Gemini can propose and formulate contextual questions with meaningful choices or free text within the existing multi-step `streamText` run while preserving contextual-first priority across existing, unfamiliar (`generic`), and mixed domains. `assessBeforeWrapUp` now triggers only when no eligible contextual issues and no unaddressed curated gaps remain. When a turn ends without a valid `ask_user` (text-only completion, rejected proposals, or exhausted 5-step budget), any server-drafted curated gap is recorded through `applyChatProposalWithDiagnostics` with `LOCAL_DISCOVERY_CALL_PREFIX` for deterministic replay, followed by at most one deadline/abort-bounded `generateText` recovery call (with schema-only `update_project_state` declared for history compatibility and `maxOutputTokens: 2048`) when the target issue was not yet presented, keeping deterministic `buildFallbackQuestion` as last-resort recovery. Added privacy-safe structured logs via [lib/logger.ts](lib/logger.ts) (`discovery.state_update`, `discovery.question.selected`, `discovery.question.fallback`, `discovery.wrap_up`) with counts, reasons, and static/sanitized topics only.
+  - **Offline verification:** Extended [tests/chat-models.test.mjs](tests/chat-models.test.mjs), [tests/discovery-chat.test.mjs](tests/discovery-chat.test.mjs), and [tests/discovery.test.mjs](tests/discovery.test.mjs). `npm test` passed **42/42** tests; `npm run lint`, `npm run typecheck`, and `git diff --check` passed.
+  - **Live Gemini smoke (2026-12-05, `gemini-3.5-flash-lite`, fictional Hebrew Pilates studio brief):** Run 1 Turn 1 succeeded (`2` upstream calls, `source="model"`, curated `scope` gap with 3 studio-specific Hebrew choices, 0 fallback; Turn 2 rejected in harness with HTTP 400 / `0` upstream calls due to empty synthetic assistant message `id`). Run 2 completed full 2-turn continuation: Turn 1 succeeded in `2` upstream calls (`source="model"`, `isCurated=true`, `topic="scope"`, 3 choices, 0 fallback); Turn 2 hit `duplicate-id` rejections on model state proposals across 5 steps, then cleanly drafted the next curated gap (`acceptance`, `source="server_curated_gap"`, `accepted=true`) and generated a studio-specific Hebrew free-text question via 1 bounded recovery call (`source="recovery_model"`, `choices=[]`, `6` total upstream calls = 5 steps + 1 recovery, 0 deterministic fallback, 0 stream/Gemini turn-order errors).
+  - **Follow-up duplicate-ID fix (2026-12-06):** After live logs reproduced the Turn 2 `duplicate-id` retry loop, extended `applyChatProposalWithDiagnostics` in [lib/project-state.ts](lib/project-state.ts) to classify duplicate rejections into privacy-safe enum codes (`duplicate_evidence_id`, `duplicate_item_id`, `duplicate_issue_id`, `duplicate_reference_id`), added static `lastStateUpdateHint` in [app/api/chat/route.ts](app/api/chat/route.ts), and clarified append-only ID uniqueness across `evidence`, `items`, and `issues` in [lib/discovery-prompt.ts](lib/discovery-prompt.ts) and [tools/update_project_state.ts](tools/update_project_state.ts). Verified offline (`npm test` 42/42, `npm run lint`, `npm run typecheck`, `git diff --check`) and in a 3-turn live dev-server `software` session: Turn 1 (`2.0s`, `stepCount=2`, `source="model"`, curated `software_scope`, 3 choices), Turn 2 (`2.2s`, `stepCount=2`, `source="model"`, `isCurated=false` contextual free-text, 0 `duplicate-id` rejections), Turn 3 (`2.8s`, `stepCount=2`, model recorded item with `issueCount=0`, `server_curated_gap` drafted `acceptance`, `source="recovery_model"` formulated free-text question, 0 deterministic fallback).
+  - **Remaining limitations:** Production build and formal multi-viewport browser walkthrough were outside the scope of this backend discovery correction.
+
 ### Phase 4 — Professional, source-linked requirements brief
 
 **Status** `Complete` · **Complexity** Small · **Dependencies** Phase 3.
@@ -585,13 +593,15 @@ The research table links directly to the primary guides used for each decision. 
 - [x] Phase 2 — Canonical state and evidence
 - [x] Phase 3 — Domain-adaptive discovery and open questions
 - [x] Phase 4 — Professional, source-linked requirements brief
-- [ ] Phase 4A — Production Readiness & Vercel Verification
-- [ ] Phase 5 — Revision-aware editing and approval
-- [ ] Phase 6 — Local project history and recovery
-- [ ] Phase 7 — Request boundaries and safe demo operation
-- [ ] Phase 8 — Existing-document intake from pasted text
-- [ ] Phase 9 — Text-PDF document intake
-- [ ] Phase 10 — DOCX document intake
-- [ ] Phase 11 — Integrated Hebrew quality and course demonstration
+- [ ] Phase 4A — Production Readiness & Vercel Verification — **FROZEN**
+- [ ] Phase 5 — Revision-aware editing and approval — **FROZEN**
+- [ ] Phase 6 — Local project history and recovery — **FROZEN**
+- [ ] Phase 7 — Request boundaries and safe demo operation — **FROZEN** (reopen only for a measured demo-safety need)
+- [ ] Phase 8 — Existing-document intake from pasted text — **FROZEN**
+- [ ] Phase 9 — Text-PDF document intake — **FROZEN**
+- [ ] Phase 10 — DOCX document intake — **FROZEN**
+- [ ] Phase 11 — Integrated Hebrew quality and course demonstration — **SUPERSEDED** by the evaluation-first gates (Gate 1 evaluation, Gate 3 demo readiness)
+
+**Freeze (Gate 0):** all phases above stay frozen unless the user reopens them. Only the gated plan applies: Gate 0 baseline, Gate 1 three-way evaluation, Gate 2 evidence-driven optional changes, Gate 3 demo readiness.
 
 When marking progress, record phase ID, date, implementation evidence, exact commands and results, manual scenarios, remaining issues and next prerequisite. Leave the next phase untouched until approved.

@@ -10,11 +10,15 @@ import {
 import { rankDiscoveryIssues } from "../lib/domain-profiles.ts"
 import {
   applyChatProposal,
+  applyChatProposalWithDiagnostics,
+  chatProposalResultSchema,
+  chatProposalSchema,
   replayProjectSession,
 } from "../lib/project-state.ts"
 import {
   askUser,
   buildFallbackQuestion,
+  issueActions,
   selectFocusedAsk,
 } from "../tools/ask_user.ts"
 
@@ -306,4 +310,344 @@ test("a live model conflict inherits both verified claim citations on replay", (
     rankDiscoveryIssues(replayed.state, "renovation")[0].evidenceIds,
     ["cite-0", "cite-1"]
   )
+})
+
+test("focused question boundary accepts 3 distinct contextual choices or free text and rejects invalid choice shapes", () => {
+  const validChoices = {
+    issueId: "discovery:software_scope",
+    questions: [
+      {
+        question: "איזו יכולת תהיה בלב הגרסה הראשונה?",
+        choices: ["הזמנת תורים", "ניהול לקוחות", "גביית תשלומים"],
+      },
+    ],
+  }
+  assert.deepEqual(
+    selectFocusedAsk([validChoices], "discovery:software_scope"),
+    validChoices
+  )
+
+  const validFreeText = {
+    issueId: "discovery:budget",
+    questions: [{ question: "מה מסגרת התקציב הזמינה?", choices: [] }],
+  }
+  assert.deepEqual(
+    selectFocusedAsk([validFreeText], "discovery:budget"),
+    validFreeText
+  )
+
+  const invalidChoiceSets = [
+    ["אפשרות אחת"],
+    ["אפשרות א", "אפשרות ב"],
+    ["א", "ב", "ג", "ד"],
+    ["Web", "web", "Mobile"],
+    ["אפשרות?", "ב", "ג"],
+    ["אפשרות？", "ב", "ג"],
+    ["אפשרות\nנוספת", "ב", "ג"],
+    ["", "ב", "ג"],
+    ["א".repeat(81), "ב", "ג"],
+    [issueActions.unknown, "ב", "ג"],
+    [issueActions.not_applicable, "ב", "ג"],
+    [issueActions.deferred, "ב", "ג"],
+  ]
+  for (const choices of invalidChoiceSets) {
+    assert.equal(
+      selectFocusedAsk(
+        [
+          {
+            issueId: "discovery:software_scope",
+            questions: [
+              {
+                question: "איזו יכולת תהיה בלב הגרסה הראשונה?",
+                choices,
+              },
+            ],
+          },
+        ],
+        "discovery:software_scope"
+      ),
+      undefined
+    )
+  }
+})
+
+test("server-drafted curated gaps replay deterministically and strip local tools in boundDiscoveryHistory", async () => {
+  const curatedGap = {
+    id: "discovery:scope",
+    topic: "scope",
+    kind: "gap",
+    description: "מה כלול בתוצאה הראשונה של הפרויקט?",
+    evidenceIds: [],
+    dependsOnItemIds: [],
+  }
+  const intake = {
+    id: "podcast-intake",
+    role: "user",
+    parts: [{ type: "text", text: "רוצים להקים אולפן פודקאסט קהילתי." }],
+  }
+  const initialSession = replayProjectSession([intake])
+  const gapCallId = LOCAL_DISCOVERY_CALL_PREFIX + "curated-gap"
+  const gapInput = {
+    baseRevision: 0,
+    evidence: [],
+    items: [],
+    issues: [curatedGap],
+  }
+  const gapOutput = applyChatProposal(initialSession, gapInput, gapCallId)
+  assert.equal(gapOutput.accepted, true)
+
+  const askCallId = LOCAL_DISCOVERY_CALL_PREFIX + "curated-ask"
+  const askInput = {
+    issueId: curatedGap.id,
+    questions: [
+      {
+        question: "מה התוצר המרכזי שצריך להשיק בשלב הראשון של האולפן?",
+        choices: [],
+      },
+    ],
+  }
+  const answerText = "חדר הקלטה אחד לשני משתתפים ופרסום פרק פיילוט"
+  const messages = [
+    intake,
+    assistant(
+      "turn-1",
+      {
+        type: "tool-update_project_state",
+        state: "output-available",
+        toolCallId: gapCallId,
+        input: gapInput,
+        output: gapOutput,
+      },
+      { type: "step-start" },
+      answered(askCallId, askInput, answerText)
+    ),
+  ]
+
+  const validated = await validateUIMessages({
+    messages,
+    tools: {
+      ask_user: askUser,
+      update_project_state: {
+        inputSchema: chatProposalSchema,
+        outputSchema: chatProposalResultSchema,
+      },
+    },
+  })
+  const replayed = replayProjectSession(validated)
+  assert.equal(replayed.validTranscript, true)
+  assert.equal(replayed.state.issues.length, 1)
+  assert.equal(replayed.state.issues[0].id, curatedGap.id)
+  assert.equal(replayed.state.issues[0].status, "answered")
+  assert.equal(replayed.state.issues[0].answer?.value, answerText)
+
+  const bounded = boundDiscoveryHistory(validated, replayed)
+  const serialized = JSON.stringify(bounded)
+  assert.equal(serialized.includes("update_project_state"), false)
+  assert.equal(serialized.includes(LOCAL_DISCOVERY_CALL_PREFIX), false)
+
+  const modelMessages = await convertToModelMessages(bounded, {
+    ignoreIncompleteToolCalls: true,
+  })
+  assert.deepEqual(
+    modelMessages.map(({ role }) => role),
+    ["user", "assistant", "user"]
+  )
+  assert.deepEqual(modelMessages[1].content, [
+    { type: "text", text: askInput.questions[0].question },
+  ])
+  assert.deepEqual(modelMessages[2].content, [{ type: "text", text: answerText }])
+})
+
+test("applyChatProposalWithDiagnostics classifies duplicate ID collisions accurately", () => {
+  const brief = "פיתוח אפליקציה לניהול תורים והתראות SMS ללקוחות"
+  const intake = {
+    id: "dup-intake",
+    role: "user",
+    parts: [{ type: "text", text: brief }],
+  }
+  const session = replayProjectSession([intake])
+
+  // Seed initial state with one evidence, one item, and one issue.
+  const seed = applyChatProposalWithDiagnostics(
+    session,
+    {
+      baseRevision: 0,
+      evidence: [{ id: "ev-1", sourceIndex: 0, quote: "ניהול תורים" }],
+      items: [
+        {
+          id: "item-1",
+          label: "יכולת",
+          value: "ניהול תורים",
+          evidenceIds: ["ev-1"],
+          dependsOnItemIds: [],
+        },
+      ],
+      issues: [
+        {
+          id: "shared-topic",
+          topic: "shared-topic",
+          kind: "gap",
+          description: "איך יישלחו התראות SMS?",
+          evidenceIds: ["ev-1"],
+          dependsOnItemIds: [],
+        },
+      ],
+    },
+    "seed-call"
+  )
+  assert.equal(seed.result.accepted, true)
+
+  // 1) duplicate_evidence_id (colliding with existing evidence ID, and repeating in batch)
+  const dupExistingEv = applyChatProposalWithDiagnostics(
+    session,
+    {
+      baseRevision: 1,
+      evidence: [{ id: "ev-1", sourceIndex: 0, quote: "התראות SMS" }],
+      items: [
+        {
+          id: "item-2",
+          label: "התראות",
+          value: "SMS",
+          evidenceIds: ["ev-1"],
+          dependsOnItemIds: [],
+        },
+      ],
+      issues: [],
+    },
+    "dup-ev-existing"
+  )
+  assert.equal(dupExistingEv.result.accepted, false)
+  assert.equal(dupExistingEv.reason, "duplicate_evidence_id")
+
+  const dupInBatchEv = applyChatProposalWithDiagnostics(
+    session,
+    {
+      baseRevision: 1,
+      evidence: [
+        { id: "ev-2", sourceIndex: 0, quote: "ניהול תורים" },
+        { id: "ev-2", sourceIndex: 0, quote: "התראות SMS" },
+      ],
+      items: [
+        {
+          id: "item-2",
+          label: "התראות",
+          value: "SMS",
+          evidenceIds: ["ev-2"],
+          dependsOnItemIds: [],
+        },
+      ],
+      issues: [],
+    },
+    "dup-ev-batch"
+  )
+  assert.equal(dupInBatchEv.result.accepted, false)
+  assert.equal(dupInBatchEv.reason, "duplicate_evidence_id")
+
+  // 2) duplicate_item_id (colliding with existing item ID AND colliding with existing issue ID)
+  for (const collidingItemId of ["item-1", "shared-topic"]) {
+    const dupItem = applyChatProposalWithDiagnostics(
+      session,
+      {
+        baseRevision: 1,
+        evidence: [],
+        items: [
+          {
+            id: collidingItemId,
+            label: "התנגשות",
+            value: "ערך",
+            evidenceIds: [],
+            dependsOnItemIds: [],
+          },
+        ],
+        issues: [],
+      },
+      `dup-item-${collidingItemId}`
+    )
+    assert.equal(dupItem.result.accepted, false)
+    assert.equal(dupItem.reason, "duplicate_item_id")
+  }
+
+  // 3) duplicate_issue_id (colliding with existing issue ID AND colliding with existing/batch item ID)
+  for (const [id, items] of [
+    ["shared-topic", []],
+    ["item-1", []],
+    [
+      "batch-shared",
+      [
+        {
+          id: "batch-shared",
+          label: "פריט",
+          value: "ערך",
+          evidenceIds: [],
+          dependsOnItemIds: [],
+        },
+      ],
+    ],
+  ]) {
+    const dupIssue = applyChatProposalWithDiagnostics(
+      session,
+      {
+        baseRevision: 1,
+        evidence: [],
+        items,
+        issues: [
+          {
+            id,
+            topic: "other-topic",
+            kind: "gap",
+            description: "סוגיה מתנגשת?",
+            evidenceIds: [],
+            dependsOnItemIds: [],
+          },
+        ],
+      },
+      `dup-issue-${id}`
+    )
+    assert.equal(dupIssue.result.accepted, false)
+    assert.equal(dupIssue.reason, "duplicate_issue_id")
+  }
+
+  // 4) duplicate_reference_id (duplicate in evidenceIds or dependsOnItemIds)
+  const dupRefEvidence = applyChatProposalWithDiagnostics(
+    session,
+    {
+      baseRevision: 1,
+      evidence: [],
+      items: [
+        {
+          id: "item-ref-ev",
+          label: "הפניה",
+          value: "ערך",
+          evidenceIds: ["ev-1", "ev-1"],
+          dependsOnItemIds: [],
+        },
+      ],
+      issues: [],
+    },
+    "dup-ref-ev"
+  )
+  assert.equal(dupRefEvidence.result.accepted, false)
+  assert.equal(dupRefEvidence.reason, "duplicate_reference_id")
+
+  const dupRefDep = applyChatProposalWithDiagnostics(
+    session,
+    {
+      baseRevision: 1,
+      evidence: [],
+      items: [],
+      issues: [
+        {
+          id: "issue-ref-dep",
+          topic: "ref-dep",
+          kind: "gap",
+          description: "שאלה?",
+          evidenceIds: [],
+          dependsOnItemIds: ["item-1", "item-1"],
+        },
+      ],
+    },
+    "dup-ref-dep"
+  )
+  assert.equal(dupRefDep.result.accepted, false)
+  assert.equal(dupRefDep.reason, "duplicate_reference_id")
 })

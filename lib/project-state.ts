@@ -610,45 +610,138 @@ function operationIdForCall(toolCallId: string) {
   return id.success ? id.data : null
 }
 
-function applySessionOperation(
+export type ChatProposalRejectionReason =
+  | "invalid_operation_id"
+  | "invalid_schema"
+  | "reserved_legacy_id"
+  | "missing_evidence_source"
+  | "evidence_quote_not_found"
+  | "ambiguous_evidence_quote"
+  | "duplicate_evidence_id"
+  | "duplicate_item_id"
+  | "duplicate_issue_id"
+  | "duplicate_reference_id"
+  | ProjectOperationError
+
+function classifyDuplicateId(
+  state: CanonicalProjectState,
+  proposal: z.infer<typeof chatProposalSchema>
+): ChatProposalRejectionReason {
+  const existingEvidence = new Set(state.evidence.map(({ id }) => id))
+  const seenEvidence = new Set<string>()
+  for (const { id } of proposal.evidence) {
+    if (existingEvidence.has(id) || seenEvidence.has(id)) {
+      return "duplicate_evidence_id"
+    }
+    seenEvidence.add(id)
+  }
+
+  const existingItems = new Set(state.items.map(({ id }) => id))
+  const existingIssues = new Set(state.issues.map(({ id }) => id))
+  const seenItems = new Set<string>()
+  for (const { id } of proposal.items) {
+    if (existingItems.has(id) || existingIssues.has(id) || seenItems.has(id)) {
+      return "duplicate_item_id"
+    }
+    seenItems.add(id)
+  }
+
+  const seenIssues = new Set<string>()
+  for (const { id } of proposal.issues) {
+    if (
+      existingIssues.has(id) ||
+      existingItems.has(id) ||
+      seenItems.has(id) ||
+      seenIssues.has(id)
+    ) {
+      return "duplicate_issue_id"
+    }
+    seenIssues.add(id)
+  }
+
+  for (const { dependsOnItemIds, evidenceIds } of [
+    ...proposal.items,
+    ...proposal.issues,
+  ]) {
+    if (hasDuplicates(dependsOnItemIds) || hasDuplicates(evidenceIds)) {
+      return "duplicate_reference_id"
+    }
+  }
+
+  return "duplicate-id"
+}
+
+export type ChatProposalDiagnostics = {
+  result: ChatProposalResult
+  itemCount: number
+  issueCount: number
+  evidenceCount: number
+  reason?: ChatProposalRejectionReason
+}
+
+function applySessionOperationResult(
   session: ProjectSession,
   operation: unknown,
   apply: typeof applyAssistantProjectOperation
-) {
+): ProjectOperationResult {
   const result = apply(session.state, operation, {
     projectId: session.state.projectId,
     sources: session.sources,
   })
   session.state = result.state
-  return result.ok
+  return result
 }
 
-export function applyChatProposal(
+function applySessionOperation(
+  session: ProjectSession,
+  operation: unknown,
+  apply: typeof applyAssistantProjectOperation
+) {
+  return applySessionOperationResult(session, operation, apply).ok
+}
+
+/**
+ * Validates and applies a model state proposal while returning privacy-safe
+ * rejection diagnostics and counts so callers can log and recover from failures
+ * without altering the strict tool output contract.
+ */
+export function applyChatProposalWithDiagnostics(
   session: ProjectSession,
   input: unknown,
   toolCallId: string
-): ChatProposalResult {
+): ChatProposalDiagnostics {
   const operationId = operationIdForCall(toolCallId)
   const parsed = chatProposalSchema.safeParse(input)
-  const reject = { operationId, accepted: false }
-  if (!operationId || !parsed.success) return reject
+  const itemCount = parsed.success ? parsed.data.items.length : 0
+  const issueCount = parsed.success ? parsed.data.issues.length : 0
+  const evidenceCount = parsed.success ? parsed.data.evidence.length : 0
+  const reject = (
+    reason: ChatProposalRejectionReason
+  ): ChatProposalDiagnostics => ({
+    result: { operationId, accepted: false },
+    itemCount,
+    issueCount,
+    evidenceCount,
+    reason,
+  })
+
+  if (!operationId) return reject("invalid_operation_id")
+  if (!parsed.success) return reject("invalid_schema")
 
   const { baseRevision, items, issues } = parsed.data
   if ([...items, ...issues].some(({ id }) => id.startsWith("legacy:"))) {
-    return reject
+    return reject("reserved_legacy_id")
   }
 
   const evidence: EvidenceInput[] = []
   for (const { id, sourceIndex, quote, start } of parsed.data.evidence) {
     const source = session.sources[sourceIndex]
-    if (!source) return reject
+    if (!source) return reject("missing_evidence_source")
     const { text, ...address } = source
     const offset = start ?? text.indexOf(quote)
-    if (
-      offset < 0 ||
-      (start === undefined && text.indexOf(quote, offset + 1) !== -1)
-    ) {
-      return reject
+    if (offset < 0) return reject("evidence_quote_not_found")
+    if (start === undefined && text.indexOf(quote, offset + 1) !== -1) {
+      return reject("ambiguous_evidence_quote")
     }
     evidence.push({
       ...address,
@@ -659,7 +752,7 @@ export function applyChatProposal(
     })
   }
 
-  const accepted = applySessionOperation(
+  const outcome = applySessionOperationResult(
     session,
     {
       version: 1,
@@ -673,7 +766,26 @@ export function applyChatProposal(
     },
     applyAssistantProjectOperation
   )
-  return { operationId, accepted }
+  const reason = outcome.ok
+    ? undefined
+    : outcome.error === "duplicate-id"
+      ? classifyDuplicateId(session.state, parsed.data)
+      : outcome.error
+  return {
+    result: { operationId, accepted: outcome.ok },
+    itemCount,
+    issueCount,
+    evidenceCount,
+    ...(reason ? { reason } : {}),
+  }
+}
+
+export function applyChatProposal(
+  session: ProjectSession,
+  input: unknown,
+  toolCallId: string
+): ChatProposalResult {
+  return applyChatProposalWithDiagnostics(session, input, toolCallId).result
 }
 
 type LegacyAnswer = {

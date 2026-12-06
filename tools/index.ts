@@ -6,6 +6,7 @@ import {
   chatProposalSchema,
   projectUpdateResultSchema,
   projectUpdateSchema,
+  type ChatProposalDiagnostics,
   type ProjectSession,
 } from "@/lib/project-state"
 import { askFocusedQuestion, askUser } from "./ask_user"
@@ -13,10 +14,17 @@ import { githubRepo } from "./github_repo"
 import { createUpdateProjectStateTool } from "./update_project_state"
 import { getWebSearch } from "./web_search"
 
-export function getDiscoveryTools(session?: ProjectSession) {
+/**
+ * Exposes the discovery toolset bound to the current project session and
+ * optional proposal observer for structured state-update diagnostics.
+ */
+export function getDiscoveryTools(
+  session?: ProjectSession,
+  onProposal?: (diagnostics: ChatProposalDiagnostics) => void
+) {
   return {
     ask_user: askFocusedQuestion,
-    update_project_state: createUpdateProjectStateTool(session),
+    update_project_state: createUpdateProjectStateTool(session, onProposal),
   }
 }
 

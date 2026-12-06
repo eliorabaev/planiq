@@ -49,6 +49,20 @@ const common = [
 const curatedTopics = new Set<string>(
   Object.values(domains).flatMap(({ topics }) => topics.map(([topic]) => topic))
 )
+const staticDiscoveryTopics = new Set<string>([
+  ...curatedTopics,
+  "scope",
+  acceptance[0],
+  ...common.map(([topic]) => topic),
+])
+
+/**
+ * Identifies static built-in discovery topics so diagnostics can avoid logging
+ * arbitrary project-specific topic identifiers.
+ */
+export function isStaticDiscoveryTopic(topic: string): boolean {
+  return staticDiscoveryTopics.has(topic)
+}
 
 export function detectDiscoveryProfile(brief: string): DiscoveryProfile {
   const matches = (Object.keys(domains) as (keyof typeof domains)[]).filter(
@@ -95,7 +109,9 @@ export function draftDiscoveryGaps(
   profile: DiscoveryProfile
 ): ProjectIssueDraft[] {
   const topics = confirmedLegacyTopics(state)
-  for (const issue of state.issues) topics.add(issue.topic)
+  for (const issue of state.issues) {
+    if (issue.status !== "invalidated") topics.add(issue.topic)
+  }
   const ids = new Set([...state.items, ...state.issues].map(({ id }) => id))
   return discoveryTopics(profile).flatMap(({ topic, question }) => {
     if (topics.has(topic)) return []
@@ -114,6 +130,25 @@ export function draftDiscoveryGaps(
       },
     ]
   })
+}
+
+/**
+ * Returns unaddressed curated gaps whose topic does not already have an active
+ * evidenced item, keeping wrap-up gating, prompt surfacing, and recovery aligned.
+ */
+export function eligibleCuratedGaps(
+  state: CanonicalProjectState,
+  profile: DiscoveryProfile
+): ProjectIssueDraft[] {
+  return draftDiscoveryGaps(state, profile).filter(
+    ({ topic }) =>
+      !state.items.some(
+        ({ id, status, evidenceIds }) =>
+          id === topic &&
+          (status === "confirmed" ||
+            (status === "proposed" && evidenceIds.length > 0))
+      )
+  )
 }
 
 // The caller identifies materially incompatible claims about the same topic.
