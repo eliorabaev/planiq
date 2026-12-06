@@ -6,6 +6,7 @@ import {
   discoveryTopics,
   draftDiscoveryConflict,
   draftDiscoveryGaps,
+  eligibleCuratedGaps,
   rankDiscoveryIssues,
   selectDiscoveryQuestion,
 } from "../lib/domain-profiles.ts"
@@ -239,5 +240,155 @@ test("a material conflict ranks first, links both claims, and preserves a human 
   assert.deepEqual(
     accept(replayProjectJournal(evidenceContext, state.journal)),
     state
+  )
+})
+
+test("eligibleCuratedGaps treats confirmed/corrected items without evidence as addressed and re-surfaces invalidated topics", () => {
+  const initial = createProjectState(context.projectId)
+
+  // Proposed curated item WITHOUT evidence does NOT address its curated topic.
+  let state = propose(initial, {
+    items: [
+      {
+        id: "budget",
+        label: "תקציב",
+        value: "לא מאומת",
+        evidenceIds: [],
+        dependsOnItemIds: [],
+      },
+    ],
+  })
+  assert.ok(
+    eligibleCuratedGaps(state, "software").some(({ topic }) => topic === "budget")
+  )
+
+  // Human confirmation (even with empty evidenceIds) marks the curated topic addressed.
+  let confirmedState = decide(state, { type: "confirm", itemId: "budget" })
+  assert.equal(
+    eligibleCuratedGaps(confirmedState, "software").some(
+      ({ topic }) => topic === "budget"
+    ),
+    false
+  )
+
+  // Human correction with empty evidenceIds also marks the curated topic addressed.
+  let correctedState = decide(state, {
+    type: "correct",
+    itemId: "budget",
+    value: "45,000 ₪",
+    evidence: [],
+    evidenceIds: [],
+  })
+  assert.equal(
+    eligibleCuratedGaps(correctedState, "software").some(
+      ({ topic }) => topic === "budget"
+    ),
+    false
+  )
+
+  // Proposed curated item WITH verified evidence counts as addressed.
+  const evidenceContext = {
+    ...context,
+    sources: [
+      {
+        type: "user-text",
+        messageId: "brief",
+        partIndex: 0,
+        text: "התקציב הוא 60,000 ₪",
+      },
+    ],
+  }
+  const evidenced = propose(
+    initial,
+    {
+      evidence: [
+        {
+          id: "ev-budget",
+          type: "user-text",
+          messageId: "brief",
+          partIndex: 0,
+          quote: "60,000 ₪",
+          start: 11,
+          end: 19,
+        },
+      ],
+      items: [
+        {
+          id: "budget",
+          label: "תקציב",
+          value: "60,000 ₪",
+          evidenceIds: ["ev-budget"],
+          dependsOnItemIds: [],
+        },
+      ],
+    },
+    evidenceContext
+  )
+  assert.equal(
+    eligibleCuratedGaps(evidenced, "software").some(
+      ({ topic }) => topic === "budget"
+    ),
+    false
+  )
+
+  // An invalidated issue (e.g. a gap depending on a corrected assumption) must not
+  // permanently suppress its curated topic, and receives a non-colliding gap ID.
+  let dependentState = propose(
+    initial,
+    {
+      items: [
+        {
+          id: "hosting",
+          label: "אירוח",
+          value: "שרת מקומי",
+          evidenceIds: [],
+          dependsOnItemIds: [],
+        },
+      ],
+      issues: [
+        {
+          id: "discovery:schedule",
+          topic: "schedule",
+          kind: "gap",
+          description: "מה מועד ההתקנה בשרת המקומי?",
+          evidenceIds: [],
+          dependsOnItemIds: ["hosting"],
+        },
+      ],
+    },
+    context
+  )
+  assert.equal(
+    eligibleCuratedGaps(dependentState, "generic").some(
+      ({ topic }) => topic === "schedule"
+    ),
+    false
+  )
+  dependentState = decide(dependentState, {
+    type: "correct",
+    itemId: "hosting",
+    value: "ענן מנוהל",
+    evidence: [],
+    evidenceIds: [],
+  })
+  assert.equal(dependentState.issues[0].status, "invalidated")
+  const resurfaced = eligibleCuratedGaps(dependentState, "generic").find(
+    ({ topic }) => topic === "schedule"
+  )
+  assert.ok(resurfaced)
+  assert.equal(resurfaced.id, "discovery:schedule:1")
+
+  // Known, unfamiliar (generic), and mixed profiles expose their expected curated topics.
+  assert.deepEqual(
+    eligibleCuratedGaps(initial, "renovation").map(({ topic }) => topic),
+    ["renovation_scope", "acceptance", "site_constraints", "budget", "schedule"]
+  )
+  assert.deepEqual(
+    eligibleCuratedGaps(initial, "generic").map(({ topic }) => topic),
+    ["scope", "acceptance", "budget", "schedule"]
+  )
+  assert.deepEqual(
+    eligibleCuratedGaps(initial, "mixed").map(({ topic }) => topic),
+    ["scope", "acceptance", "budget", "schedule"]
   )
 })

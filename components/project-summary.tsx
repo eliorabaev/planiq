@@ -36,6 +36,19 @@ const statusLabels = {
   not_applicable: "לא רלוונטי",
 } satisfies Record<SummaryFields[number]["status"], string>
 
+function fieldStatusLabel(
+  status: SummaryFields[number]["status"],
+  basis?: SummaryFields[number]["basis"]
+) {
+  if (status === "proposed" && basis === "stated") {
+    return "נמסר במפורש · ממתין לאישור"
+  }
+  if (status === "proposed" && basis === "interpretation") {
+    return "פרשנות מהשיחה · ממתינה לאישור"
+  }
+  return statusLabels[status]
+}
+
 export function ProjectSummary({
   variant,
   ...props
@@ -138,12 +151,12 @@ function SummaryBody({
         </section>
       )}
       <dl className="divide-y divide-divider border-y border-divider">
-        {fields.map(({ key, label, status, value }) => (
+        {fields.map(({ key, label, status, value, basis }) => (
           <div key={key} className="py-3">
             <dt className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
               <bdi className="min-w-0 font-semibold wrap-anywhere">{label}</bdi>
               <span className="text-xs font-medium text-muted-foreground">
-                {statusLabels[status]}
+                {fieldStatusLabel(status, basis)}
               </span>
             </dt>
             <dd className="mt-1 text-sm wrap-anywhere whitespace-pre-wrap">
