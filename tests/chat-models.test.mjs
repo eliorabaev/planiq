@@ -72,8 +72,8 @@ function modelTurn(fields = {}) {
   return {
     facts: [],
     changes: [],
-    ambiguities: [],
-    unresolvedDecisions: [],
+    decisions: [],
+    resolvedIssues: [],
     nextQuestion: null,
     ...fields,
   }
@@ -301,14 +301,22 @@ test("discovery sends completed and deferred coverage and selects an independent
     const context = JSON.parse(contents[0].parts[0].text)
     turnNumber += 1
     if (turnNumber === 1) {
-      assert.ok(
-        context.topicCoverage.some(({ status }) => status === "unasked")
-      )
+      assert.equal(context.topicCoverage, undefined)
       return gemini(
         modelTurn({
-          unresolvedDecisions: [
-            "האם צריך חיבור ליומן חיצוני?",
-            "מי מאשר שינוי בתורים?",
+          decisions: [
+            {
+              ref: "d1",
+              topic: "calendar_sync",
+              label: "האם צריך חיבור ליומן חיצוני?",
+              kind: "gap",
+            },
+            {
+              ref: "d2",
+              topic: "approval_roles",
+              label: "מי מאשר שינוי בתורים?",
+              kind: "gap",
+            },
           ],
           nextQuestion: primary,
         })
@@ -510,4 +518,227 @@ test("invalid requests fail before Gemini, and a summary request does not ask an
   )
   assert.ok(reply.parts.every((part) => part.type !== "tool-ask_user"))
   assert.equal(fetchStub.mock.callCount(), 0)
+})
+
+test("route preserves untruncated openIssues, blocks premature wrap-up, and respects explicit finish requests", async (t) => {
+  setupProduction(t)
+  const post = await loadChatRoute()
+  let capturedContext
+  const fetchStub = t.mock.method(globalThis, "fetch", async (url, options) => {
+    assert.equal(String(url), modelUrl)
+    const { contents } = JSON.parse(options.body)
+    capturedContext = JSON.parse(contents[0].parts[0].text)
+    return gemini(modelTurn())
+  })
+
+  // Seed 1 early open issue followed by 13 answered issues (>12 explored limit).
+  const parts = []
+  const seedInput = modelTurn({
+    decisions: [
+      {
+        ref: "d1",
+        topic: "cancellation_policy",
+        label: "מה מדיניות ביטול תורים?",
+        kind: "gap",
+      },
+    ],
+  })
+  const seedCallId = "discovery-turn:early-open"
+  const seedSession = replayProjectSession([intake])
+  const seedOut = {
+    operationId: `tool:${seedCallId}`,
+    accepted: true,
+  }
+  parts.push({
+    type: "tool-update_project_state",
+    toolCallId: seedCallId,
+    state: "output-available",
+    input: seedInput,
+    output: seedOut,
+  })
+  for (let i = 0; i < 13; i++) {
+    const callId = `discovery-turn:explored-${i}`
+    const qText = `שאלה מספר ${i + 1}?`
+    const turnInput = modelTurn({
+      nextQuestion: {
+        topic: `topic_${i}`,
+        topicLabel: `נושא ${i + 1}`,
+        question: qText,
+        choices: [],
+      },
+    })
+    const probe = replayProjectSession([
+      intake,
+      { id: "history", role: "assistant", parts },
+    ])
+    // Determine the issueId that replay will assign to this question.
+    const nextParts = [
+      ...parts,
+      {
+        type: "tool-update_project_state",
+        toolCallId: callId,
+        state: "output-available",
+        input: turnInput,
+        output: { operationId: `tool:${callId}`, accepted: true },
+      },
+    ]
+    const afterUpdate = replayProjectSession([
+      intake,
+      { id: "history", role: "assistant", parts: nextParts },
+    ])
+    const created = afterUpdate.state.issues.find(
+      ({ topic }) => topic === `topic_${i}`
+    )
+    assert.ok(created && probe.validTranscript)
+    parts.push(nextParts.at(-1), {
+      type: "tool-ask_user",
+      toolCallId: `ask-explored-${i}`,
+      state: "output-available",
+      input: {
+        issueId: created.id,
+        questions: [{ question: qText, choices: [] }],
+      },
+      output: [{ question: qText, answer: `תשובה ${i + 1}` }],
+    })
+  }
+  const historyMessage = { id: "history", role: "assistant", parts }
+  const beforeRoute = replayProjectSession([intake, historyMessage])
+  const earlyOpen = beforeRoute.state.issues.find(
+    ({ description }) => description === "מה מדיניות ביטול תורים?"
+  )
+  assert.ok(earlyOpen && seedSession.validTranscript)
+
+  // Even when Gemini returns nextQuestion: null, the route must ask the remaining open issue
+  // instead of wrapping up, and must have exposed it in openIssues despite 13 newer explored issues.
+  const turn = await readTurn(
+    await post(request([intake, historyMessage])),
+    historyMessage
+  )
+  assert.equal(fetchStub.mock.callCount(), 1)
+  assert.equal(capturedContext.exploredTopics.length, 12)
+  assert.ok(
+    capturedContext.exploredTopics.every(({ status }) => status !== "open")
+  )
+  assert.deepEqual(
+    capturedContext.openIssues.map(({ id }) => id),
+    [earlyOpen.id]
+  )
+  const asked = turn.parts.findLast((part) => part.type === "tool-ask_user")
+  assert.equal(asked.state, "input-available")
+  assert.equal(asked.input.issueId, earlyOpen.id)
+  assert.equal(asked.input.questions[0].question, "מה מדיניות ביטול תורים?")
+
+  // Explicit user request to finish/draft must still bypass discovery with zero Gemini calls.
+  for (const finishText of ["אפשר טיוטה", "סיימתי"]) {
+    const finishReply = await readTurn(
+      await post(
+        request([
+          intake,
+          historyMessage,
+          {
+            id: `finish-${finishText.length}`,
+            role: "user",
+            parts: [{ type: "text", text: finishText }],
+          },
+        ])
+      )
+    )
+    assert.ok(finishReply.parts.every((part) => part.type !== "tool-ask_user"))
+    assert.ok(finishReply.parts.some((part) => part.type === "text"))
+  }
+  assert.equal(fetchStub.mock.callCount(), 1)
+})
+
+test("unified decisions prevent S1 paraphrased duplication and allow one answer to resolve multiple open issues in one provider call", async (t) => {
+  setupProduction(t)
+  const post = await loadChatRoute()
+  const answer =
+    "המזכירה במרפאה קובעת תורים. אנחנו רוצים לשלוח תזכורות ב-SMS."
+  let turnNumber = 0
+  const fetchStub = t.mock.method(globalThis, "fetch", async (url, options) => {
+    assert.equal(String(url), modelUrl)
+    const { contents } = JSON.parse(options.body)
+    const context = JSON.parse(contents[0].parts[0].text)
+    turnNumber += 1
+    if (turnNumber === 1) {
+      return gemini(
+        modelTurn({
+          decisions: [
+            {
+              ref: "d1",
+              topic: "scope",
+              label: "יש להגדיר מה כלול בתוצאה הראשונה של הפרויקט",
+              kind: "gap",
+            },
+            {
+              ref: "d2",
+              topic: "notifications",
+              label: "ערוץ שליחת התזכורות",
+              kind: "gap",
+            },
+          ],
+          nextQuestion: {
+            decisionRef: "d1",
+            topic: "scope",
+            question: "מה כלול בתוצאה הראשונה של הפרויקט?",
+            choices: [],
+          },
+        })
+      )
+    }
+    const notif = context.openIssues.find(
+      ({ topic }) => topic === "notifications"
+    )
+    assert.ok(notif)
+    return gemini(
+      modelTurn({
+        facts: [
+          {
+            label: "קביעת תורים",
+            value: "המזכירה במרפאה קובעת תורים.",
+            quote: "המזכירה במרפאה קובעת תורים.",
+            kind: "stated",
+          },
+          {
+            label: "ערוץ תזכורות",
+            value: "אנחנו רוצים לשלוח תזכורות ב-SMS.",
+            quote: "אנחנו רוצים לשלוח תזכורות ב-SMS.",
+            kind: "stated",
+          },
+        ],
+        resolvedIssues: [
+          {
+            issueId: notif.id,
+            quote: "אנחנו רוצים לשלוח תזכורות ב-SMS.",
+          },
+        ],
+        nextQuestion: null,
+      })
+    )
+  })
+
+  const first = await readTurn(await post(request()))
+  assert.equal(fetchStub.mock.callCount(), 1)
+  const afterFirst = replayProjectSession([intake, first])
+  assert.equal(afterFirst.state.issues.length, 2)
+  const asked = first.parts.findLast((part) => part.type === "tool-ask_user")
+  assert.equal(asked.input.issueId, afterFirst.state.issues[0].id)
+
+  asked.state = "output-available"
+  asked.output = [{ question: asked.input.questions[0].question, answer }]
+  const second = await readTurn(
+    await post(request([intake, first])),
+    first
+  )
+  assert.equal(fetchStub.mock.callCount(), 2)
+  const afterSecond = replayProjectSession([intake, second])
+  assert.equal(
+    afterSecond.state.issues.every(({ status }) => status === "answered"),
+    true
+  )
+  assert.equal(
+    afterSecond.state.items.every(({ status }) => status === "proposed"),
+    true
+  )
+  assert.ok(second.parts.some((part) => part.type === "text"))
 })

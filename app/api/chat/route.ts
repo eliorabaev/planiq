@@ -9,7 +9,7 @@ import {
 import { z } from "zod"
 
 import { DISCOVERY_PROMPT } from "@/lib/discovery-prompt"
-import { detectDiscoveryProfile, discoveryTopics } from "@/lib/domain-profiles"
+import { detectDiscoveryProfile } from "@/lib/domain-profiles"
 import { logEvent } from "@/lib/logger"
 import {
   CHAT_UNAVAILABLE_MESSAGE,
@@ -36,8 +36,16 @@ const recentAnswerLimit = 3
 const answerLengthLimit = 2400
 
 // Keep the provider schema simple. The application validates limits and evidence.
+const discoveryDecisionWireSchema = z.object({
+  ref: z.string(),
+  topic: z.string(),
+  label: z.string(),
+  kind: z.enum(["gap", "conflict"]),
+})
+
 const discoveryQuestionWireSchema = z.object({
   issueId: z.string().optional(),
+  decisionRef: z.string().optional(),
   topic: z.string().optional(),
   topicLabel: z.string().optional(),
   question: z.string(),
@@ -63,8 +71,13 @@ const discoveryWireSchema = z.object({
       priorQuote: z.string().optional(),
     })
   ),
-  ambiguities: z.array(z.string()),
-  unresolvedDecisions: z.array(z.string()),
+  decisions: z.array(discoveryDecisionWireSchema),
+  resolvedIssues: z.array(
+    z.object({
+      issueId: z.string(),
+      quote: z.string(),
+    })
+  ),
   nextQuestion: discoveryQuestionWireSchema.nullable(),
   alternativeQuestion: discoveryQuestionWireSchema.nullable().optional(),
 })
@@ -75,7 +88,6 @@ function promptContext(
 ) {
   const description =
     session.sources.find((source) => source.type === "user-text")?.text ?? ""
-  const profile = detectDiscoveryProfile(description)
   const latest = session.sources.at(-1)
   const recent = session.sources.slice(-recentAnswerLimit).map((source) => {
     const question =
@@ -112,20 +124,17 @@ function promptContext(
     issue.kind === "conflict" && issue.status === "open"
       ? "conflicting"
       : issue.status
-  const topicCoverage = discoveryTopics(profile).map(({ topic, question }) => {
-    const issue = session.state.issues.findLast(
-      (candidate) =>
-        candidate.topic === topic && candidate.status !== "invalidated"
-    )
-    return {
+  const openIssues = session.state.issues
+    .filter(({ status }) => status === "open")
+    .map(({ id, topic, kind, status, description }) => ({
+      id,
       topic,
-      status: issue ? issueStatus(issue) : "unasked",
-      ...(issue?.status === "open" ? { issueId: issue.id } : {}),
-      question: issue?.description ?? question,
-    }
-  })
+      kind,
+      status: issueStatus({ kind, status }),
+      description,
+    }))
   const exploredTopics = session.state.issues
-    .filter(({ status }) => status !== "invalidated")
+    .filter(({ status }) => status !== "open" && status !== "invalidated")
     .slice(-12)
     .map(({ id, topic, kind, status, description, answer }) => ({
       id,
@@ -140,7 +149,7 @@ function promptContext(
       latest?.text === description
         ? undefined
         : description.slice(0, answerLengthLimit),
-    topicCoverage,
+    openIssues,
     exploredTopics,
     previousAnswers: recent.slice(0, -1),
     latestAnswer: recent.at(-1),
@@ -231,7 +240,10 @@ export async function POST(req: Request) {
           .trim()
       : ""
   const summaryRequested =
-    /^(?:אפשר |תנו לי |תן לי |תני לי |בבקשה )?(?:סיכום|סכמו|סכם|סכמי|summary)(?:\s|[.!?]|$)/iu.test(
+    /^(?:אפשר |תנו לי |תן לי |תני לי |בבקשה )?(?:סיכום|סכמו|סכם|סכמי|טיוטה|יצירת טיוטה|מסמך אפיון|summary|draft)(?:\s|[.!?]|$)/iu.test(
+      lastText
+    ) ||
+    /^(?:(?:אפשר |בבקשה |רוצה |רוצים )?(?:לסיים|לסגור|להפסיק)(?:\s+(?:כאן|עכשיו|את השיחה|את האפיון))?|סיימתי|סיימנו|finish|done)[.!?]*$/iu.test(
       lastText
     )
 
@@ -284,6 +296,9 @@ export async function POST(req: Request) {
             | undefined
         ) => {
           if (!candidate) return null
+          const referencedDecision = candidate.decisionRef
+            ? output.decisions.find(({ ref }) => ref === candidate.decisionRef)
+            : undefined
           const referencedIssue = session.state.issues.find(
             ({ id, status }) =>
               id === candidate.issueId && status !== "invalidated"
@@ -293,13 +308,16 @@ export async function POST(req: Request) {
           const isReopened = candidate.issueId === context.reopened?.id
           const normalized = {
             ...candidate,
-            issueId:
-              isReopened ||
-              (referencedIssue && (candidate.revisitQuote || !candidate.topic))
+            decisionRef: referencedDecision?.ref,
+            issueId: referencedDecision
+              ? undefined
+              : isReopened ||
+                  (referencedIssue &&
+                    (candidate.revisitQuote || !candidate.topic))
                 ? referencedIssue?.id
                 : issue?.id,
             question: buildFallbackQuestion({
-              kind: issue?.kind ?? "gap",
+              kind: referencedDecision?.kind ?? issue?.kind ?? "gap",
               description: candidate.question,
             }),
             choices: focusedQuestionSchema.safeParse(candidate).success
@@ -358,10 +376,10 @@ export async function POST(req: Request) {
           output: { operationId, accepted },
         })
 
+        const focusedIssue = focusIssueId
+          ? session.state.issues.find(({ id }) => id === focusIssueId)
+          : undefined
         if (focusIssueId) {
-          const focusedIssue = session.state.issues.find(
-            ({ id }) => id === focusIssueId
-          )
           const question =
             selectedQuestion?.question ??
             buildFallbackQuestion(
@@ -387,7 +405,11 @@ export async function POST(req: Request) {
           ...diagnostic,
           hasQuestion: Boolean(focusIssueId),
           questionOutcome: focusIssueId
-            ? selectedQuestion ? "candidate_selected" : "conflict_selected"
+            ? selectedQuestion
+              ? "candidate_selected"
+              : focusedIssue?.kind === "conflict"
+                ? "conflict_selected"
+                : "open_issue_selected"
             : questionCandidates ? "no_eligible_candidate" : "no_question_proposed",
         })
       }
