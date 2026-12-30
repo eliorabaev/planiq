@@ -147,7 +147,7 @@ export type BriefEntry = {
   label?: string
   text: string
   grounded?: boolean
-  authority?: "context" | "stated"
+  authority?: "context" | "stated" | "proposed"
   status?: Exclude<BriefEntryStatus, "confirmed" | "proposed">
   sourceRefs: readonly BriefSourceRef[]
   evidenceIds: readonly string[]
@@ -376,6 +376,19 @@ function resolveSection(topic: string, profile: DiscoveryProfile) {
     title: meta.kind === "scope" ? scopeTitles[profile] : meta.title!,
     label: meta.label,
   }
+}
+
+function resolveFactSection(fact: CanonicalFact, profile: DiscoveryProfile) {
+  const section = resolveSection(fact.topic ?? "", profile)
+  if (section.title !== requirementsTitles[profile] || !fact.label)
+    return section
+  if (/שעות\s+(?:פעילות|פתיחה|סגירה)|הפסקת\s+צהריים/u.test(fact.label)) {
+    return { ...section, title: "שעות פעילות" }
+  }
+  if (/(?:מחיר|תספורת|משך\s+(?:זמן|שירות))|^שירות\s/u.test(fact.label)) {
+    return { ...section, title: "שירותים ומחירים" }
+  }
+  return section
 }
 
 /**
@@ -608,17 +621,22 @@ export function deterministicEntryForFact(
       resolveSection(fact.topic, profile).title)
     : undefined
   if (fact.authority === "proposed") {
+    if (fact.basis === "stated" && fact.grounded) {
+      return {
+        label: fact.label === fact.text ? undefined : fact.label,
+        text: fact.text,
+        authority: "proposed",
+        grounded: true,
+        sourceRefs: [fact.sourceRef],
+        evidenceIds: fact.evidenceIds,
+      }
+    }
     const statement =
       fact.label && fact.label !== fact.text
         ? `${fact.label}: ${fact.text}`
         : fact.text
     return {
-      text:
-        fact.basis === "stated"
-          ? `נמסר במפורש: ${statement}`
-          : fact.basis === "interpretation"
-            ? `פרשנות מהשיחה: ${statement}`
-            : statement,
+      text: statement,
       grounded: fact.grounded,
       sourceRefs: [fact.sourceRef],
       evidenceIds: fact.evidenceIds,
@@ -733,7 +751,10 @@ export function buildDeterministicStructuredBrief(
       background.push(deterministicEntryForFact(fact, profile))
       continue
     }
-    if (fact.authority === "proposed") {
+    if (
+      fact.authority === "proposed" &&
+      (fact.basis !== "stated" || !fact.grounded)
+    ) {
       proposals.push(deterministicEntryForFact(fact, profile))
       continue
     }
@@ -741,7 +762,11 @@ export function buildDeterministicStructuredBrief(
       notApplicableDecisions.push(deterministicEntryForFact(fact, profile))
       continue
     }
-    if (fact.authority !== "confirmed" && fact.authority !== "stated") {
+    if (
+      fact.authority !== "confirmed" &&
+      fact.authority !== "stated" &&
+      fact.authority !== "proposed"
+    ) {
       unresolvedDecisions.push(deterministicEntryForFact(fact, profile))
       continue
     }
@@ -764,7 +789,7 @@ export function buildDeterministicStructuredBrief(
       continue
     }
 
-    const { kind, title } = resolveSection(fact.topic ?? "", profile)
+    const { kind, title } = resolveFactSection(fact, profile)
     if (kind === "acceptance") hasAcceptanceCriteria = true
     sectionFor(kind, title).entries.push(
       deterministicEntryForFact(fact, profile)
@@ -920,8 +945,9 @@ export function renderStructuredBrief(
         const label = entry.label?.trim()
           ? escapeClientMarkdown(entry.label)
           : ""
-        if (humanId && label) return `- **${humanId} · ${label}:** ${detail}`
-        if (humanId) return `- **${humanId}:** ${detail}`
+        if (humanId && entry.authority !== "proposed") {
+          return `- **${label ? `${humanId} · ${label}` : humanId}:** ${detail}`
+        }
         if (label) return `- **${label}:** ${detail}`
         return `- ${detail}`
       })
@@ -931,13 +957,9 @@ export function renderStructuredBrief(
   }
 
   if (spec.proposals.length) {
-    const title = "הצעות והנחות הממתינות לאישור"
+    const title = "פרטים לבדיקה"
     const lines = spec.proposals.map((entry) => {
       const humanId = nextId("PROP")
-      const qualifier =
-        entry.grounded === false
-          ? "הנחה ללא תימוכין ישירים — ממתינה לאישור"
-          : "ממתין לאישור"
       traceability.push({
         humanId,
         sectionTitle: title,
@@ -946,11 +968,12 @@ export function renderStructuredBrief(
         sourceRefs: entry.sourceRefs,
         evidenceIds: entry.evidenceIds,
       })
-      return `- **${humanId} (${qualifier}):** ${escapeClientMarkdown(entry.text)}`
+      const detail = escapeClientMarkdown(
+        entry.label ? `${entry.label}: ${entry.text}` : entry.text
+      )
+      return entry.grounded === false ? `- ${detail} (הנחה)` : `- ${detail}`
     })
-    blocks.push(
-      `## ${title}\n\nהסעיפים הבאים נוסחו כהצעות במהלך האפיון וטרם אושרו כדרישות מחייבות:\n\n${lines.join("\n")}`
-    )
+    blocks.push(`## ${title}\n\n${lines.join("\n")}`)
   }
 
   if (spec.unresolvedDecisions.length) {

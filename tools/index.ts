@@ -7,6 +7,7 @@ import {
   discoveryTurnSchema,
   projectUpdateResultSchema,
   projectUpdateSchema,
+  transcriptExtractionSchema,
 } from "@/lib/project-state"
 import { askUser } from "./ask_user"
 import { githubRepo } from "./github_repo"
@@ -17,6 +18,7 @@ export function getTools(modelId: string) {
     ask_user: askUser,
     update_project_state: {
       inputSchema: z.union([
+        transcriptExtractionSchema,
         discoveryTurnSchema,
         chatProposalSchema,
         projectUpdateSchema,
@@ -44,6 +46,7 @@ export type ChatUIMessage = UIMessage<
   }> & {
     update_project_state: {
       input:
+        | z.infer<typeof transcriptExtractionSchema>
         | z.infer<typeof discoveryTurnSchema>
         | z.infer<typeof chatProposalSchema>
         | z.infer<typeof projectUpdateSchema>

@@ -163,10 +163,18 @@ export const assistantProjectOperationSchema = z.discriminatedUnion("type", [
         .array(z.strictObject({ itemId: stableId, item: itemDraft }))
         .max(16),
       issues: z.array(issueDraft).max(32),
+      resolvedIssues: z
+        .array(z.strictObject({ issueId: stableId, evidenceIds }))
+        .max(16)
+        .optional(),
     })
     .refine(
-      ({ items, replacements, issues }) =>
-        items.length + replacements.length + issues.length > 0
+      ({ items, replacements, issues, resolvedIssues }) =>
+        items.length +
+          replacements.length +
+          issues.length +
+          (resolvedIssues?.length ?? 0) >
+        0
     ),
 ])
 
@@ -304,6 +312,8 @@ function applyCanonicalOperation(
   if (operation.type === "propose" || operation.type === "discovery") {
     const replacements =
       operation.type === "discovery" ? operation.replacements : []
+    const resolvedIssues =
+      operation.type === "discovery" ? (operation.resolvedIssues ?? []) : []
     const addedItems = [
       ...operation.items,
       ...replacements.map(({ item }) => item),
@@ -316,6 +326,19 @@ function applyCanonicalOperation(
       ...operation.issues.map(({ id }) => id),
     ]
     if (hasDuplicates(ids)) return reject("duplicate-id")
+    if (hasDuplicates(resolvedIssues.map(({ issueId }) => issueId))) {
+      return reject("duplicate-id")
+    }
+    for (const resolved of resolvedIssues) {
+      const target = issues.find(({ id }) => id === resolved.issueId)
+      if (!target) return reject("missing-reference")
+      if (target.status !== "open") return reject("invalid-transition")
+      if (resolved.evidenceIds.length === 0) return reject("invalid-evidence")
+      if (hasDuplicates(resolved.evidenceIds)) return reject("duplicate-id")
+      if (resolved.evidenceIds.some((id) => !knownEvidence.has(id))) {
+        return reject("missing-reference")
+      }
+    }
     if (
       hasDuplicates(replacements.map(({ itemId }) => itemId)) ||
       replacements.some(({ itemId, item }) => {
@@ -378,6 +401,22 @@ function applyCanonicalOperation(
           ? { ...issue, status: "invalidated" }
           : issue
       )
+    }
+    if (resolvedIssues.length) {
+      const resolvedById = new Map(
+        resolvedIssues.map(({ issueId, evidenceIds }) => [issueId, evidenceIds])
+      )
+      issues = issues.map((issue) => {
+        const extraEvidence = resolvedById.get(issue.id)
+        if (!extraEvidence) return issue
+        return {
+          ...issue,
+          status: "answered",
+          evidenceIds: [
+            ...new Set([...issue.evidenceIds, ...extraEvidence]),
+          ].slice(0, 32),
+        }
+      })
     }
     items = [
       ...items,
@@ -627,8 +666,16 @@ export const chatProposalResultSchema = z.strictObject({
   accepted: z.boolean(),
 })
 
+const discoveryDecisionSchema = z.strictObject({
+  ref: stableId,
+  topic: stableId,
+  label: textValue,
+  kind: z.enum(["gap", "conflict"]),
+})
+
 const discoveryQuestionSchema = z.strictObject({
   issueId: stableId.optional(),
+  decisionRef: stableId.optional(),
   topic: stableId.optional(),
   topicLabel: z.string().trim().min(1).max(220).optional(),
   revisitQuote: span.quote.optional(),
@@ -658,11 +705,59 @@ export const discoveryTurnSchema = z.strictObject({
       })
     )
     .max(8),
-  ambiguities: z.array(textValue).max(8),
-  unresolvedDecisions: z.array(textValue).max(8),
+  decisions: z.array(discoveryDecisionSchema).max(16).optional(),
+  resolvedIssues: z
+    .array(
+      z.strictObject({
+        issueId: stableId,
+        quote: span.quote,
+      })
+    )
+    .max(16)
+    .optional(),
+  ambiguities: z.array(textValue).max(8).optional(),
+  unresolvedDecisions: z.array(textValue).max(8).optional(),
   nextQuestion: discoveryQuestionSchema.nullable(),
   alternativeQuestion: discoveryQuestionSchema.nullable().optional(),
 })
+
+export const transcriptExtractionSchema = z.strictObject({
+  kind: z.literal("transcript_extraction"),
+  requirements: z
+    .array(
+      z.strictObject({
+        label: z.string().trim().min(1).max(80),
+        value: textValue,
+        quote: span.quote,
+        kind: z.enum(["stated", "paraphrased", "interpretation"]),
+      })
+    )
+    .max(32),
+  superseded: z
+    .array(
+      z.strictObject({
+        label: z.string().trim().min(1).max(80),
+        oldValue: textValue,
+        newValue: textValue,
+        oldQuote: span.quote,
+        newQuote: span.quote,
+      })
+    )
+    .max(16),
+  unresolvedDecisions: z
+    .array(
+      z.strictObject({
+        topic: z.string().trim().min(1).max(80),
+        label: textValue,
+        kind: z.enum(["gap", "conflict"]),
+        status: z.enum(["open", "unknown", "deferred"]),
+        quote: span.quote.optional(),
+      })
+    )
+    .max(32),
+})
+
+export type TranscriptExtraction = z.infer<typeof transcriptExtractionSchema>
 
 export const localProjectDecisionsSchema = z.array(
   z.strictObject({
@@ -741,6 +836,13 @@ const pendingActionAnswers = new Set([
   ...notApplicableAnswers,
   "לדחות להמשך",
   "תשובה אחרת",
+])
+
+const genericDiscoveryTopics = new Set([
+  "discovery_ambiguity",
+  "discovery_decision",
+  "discovery_question",
+  "discovery_change",
 ])
 
 function normalizeShortAnswer(value: string) {
@@ -972,6 +1074,8 @@ export function applyDiscoveryTurn(
   const evidence: EvidenceInput[] = []
   let evidenceIndex = 0
   const evidenceForQuote = (quote: string) => {
+    const existing = evidence.find((entry) => entry.quote === quote)
+    if (existing) return existing.id
     const start = text.indexOf(quote)
     if (
       start < 0 ||
@@ -1084,6 +1188,23 @@ export function applyDiscoveryTurn(
     }
   }
 
+  const resolvedIssues: { issueId: string; evidenceIds: string[] }[] = []
+  const resolvedIssueIds = new Set<string>()
+  for (const entry of parsed.data.resolvedIssues ?? []) {
+    if (
+      resolvedIssueIds.has(entry.issueId) ||
+      pendingActionAnswers.has(normalizeShortAnswer(entry.quote)) ||
+      pendingActionAnswers.has(normalizeShortAnswer(text))
+    )
+      continue
+    const target = session.state.issues.find(({ id }) => id === entry.issueId)
+    if (!target || target.status !== "open") continue
+    const evidenceId = evidenceForQuote(entry.quote)
+    if (!evidenceId) continue
+    resolvedIssueIds.add(target.id)
+    resolvedIssues.push({ issueId: target.id, evidenceIds: [evidenceId] })
+  }
+
   const makeIssue = (kind: string, index: number, description: string) => ({
     id: discoveryChildId(operationId, kind, index),
     topic: kind === "ambiguity" ? "discovery_ambiguity" : "discovery_decision",
@@ -1092,99 +1213,287 @@ export function applyDiscoveryTurn(
     evidenceIds: [] as string[],
     dependsOnItemIds: [] as string[],
   })
-  const addDecision = (kind: string, index: number, description: string) => {
-    if (
-      [...session.state.issues, ...issues].some(
-        (issue) =>
-          (!("status" in issue) || issue.status !== "invalidated") &&
-          normalizeShortAnswer(issue.description) ===
-            normalizeShortAnswer(description)
+
+  const canRevisit = (existing: ProjectIssue, revisitQuote?: string) =>
+    Boolean(
+      revisitQuote &&
+      text.includes(revisitQuote) &&
+      !pendingActionAnswers.has(normalizeShortAnswer(revisitQuote)) &&
+      !pendingActionAnswers.has(normalizeShortAnswer(text)) &&
+      !session.state.evidence.some(
+        ({ id, quote }) =>
+          existing.evidenceIds.includes(id) && quote.includes(revisitQuote)
       )
     )
-      return
-    issues.push(makeIssue(kind, index, description))
-  }
-  parsed.data.ambiguities.forEach((text, index) =>
-    addDecision("ambiguity", index, text)
-  )
-  parsed.data.unresolvedDecisions.forEach((text, index) =>
-    addDecision("decision", index, text)
-  )
-  for (const [index, change] of protectedChanges.entries()) {
-    issues.push({
-      id: discoveryChildId(operationId, "conflict", index),
-      topic: "discovery_change",
-      kind: "conflict",
-      description: "נמסר ערך חדש לפרט שכבר אושר; נדרשת הכרעה אם לשנותו.",
-      evidenceIds: [],
-      dependsOnItemIds: [change.itemId, change.newItemId],
-    })
-  }
+
+  const isLegacyTurn =
+    parsed.data.decisions === undefined &&
+    (parsed.data.ambiguities !== undefined ||
+      parsed.data.unresolvedDecisions !== undefined)
 
   let focusIssueId: string | null = null
   let question: DiscoveryTurnResult["question"] = null
-  for (const candidate of [
-    parsed.data.nextQuestion,
-    parsed.data.alternativeQuestion,
-  ]) {
-    if (!candidate) continue
-    const repeated = session.state.issues.findLast(
-      (issue) =>
-        issue.status !== "invalidated" &&
-        ((candidate.topic && issue.topic === candidate.topic) ||
-          normalizeShortAnswer(issue.question ?? issue.description) ===
-            normalizeShortAnswer(candidate.question))
-    )
-    const referenced = session.state.issues.find(
-      ({ id }) => id === candidate.issueId
-    )
-    const existing =
-      referenced?.status === "open" &&
-      (referenced.decisionOperationId || referenced.kind === "conflict")
-        ? referenced
-        : (repeated ??
-          (referenced?.status !== "invalidated" ? referenced : undefined))
-    const revisitQuote = candidate.revisitQuote
-    if (
-      existing &&
-      existing.status !== "open" &&
-      !(
-        revisitQuote &&
-        text.includes(revisitQuote) &&
-        !pendingActionAnswers.has(normalizeShortAnswer(revisitQuote)) &&
-        !pendingActionAnswers.has(normalizeShortAnswer(text)) &&
-        !session.state.evidence.some(
-          ({ id, quote }) =>
-            existing.evidenceIds.includes(id) && quote.includes(revisitQuote)
+
+  if (!isLegacyTurn) {
+    const decisionIdsByRef = new Map<string, string>()
+    const decisionDraftsById = new Map<string, z.infer<typeof issueDraft>>()
+    const seenRefs = new Set<string>()
+    for (const [index, decision] of (parsed.data.decisions ?? []).entries()) {
+      if (seenRefs.has(decision.ref)) continue
+      seenRefs.add(decision.ref)
+      const normalized = normalizeShortAnswer(decision.label)
+      if (
+        [...session.state.issues, ...issues].some(
+          (issue) =>
+            (!("status" in issue) || issue.status !== "invalidated") &&
+            issue.topic === decision.topic &&
+            normalizeShortAnswer(issue.description) === normalized
         )
       )
-    )
-      continue
-
-    question = { question: candidate.question, choices: candidate.choices }
-    if (existing?.status === "open") {
-      focusIssueId = existing.id
-    } else {
-      const issue = makeIssue(
-        "question",
-        0,
-        candidate.topicLabel ?? candidate.question
-      )
-      issues.push({
-        ...issue,
-        topic: existing?.topic ?? candidate.topic ?? "discovery_question",
-        question: candidate.question,
-      })
-      focusIssueId = issue.id
+        continue
+      const draft: z.infer<typeof issueDraft> = {
+        id: discoveryChildId(operationId, "decision", index),
+        topic: decision.topic,
+        kind: decision.kind,
+        description: decision.label,
+        evidenceIds: [],
+        dependsOnItemIds: [],
+      }
+      issues.push(draft)
+      decisionIdsByRef.set(decision.ref, draft.id)
+      decisionDraftsById.set(draft.id, draft)
     }
-    break
+    for (const [index, change] of protectedChanges.entries()) {
+      issues.push({
+        id: discoveryChildId(operationId, "conflict", index),
+        topic: "discovery_change",
+        kind: "conflict",
+        description: "נמסר ערך חדש לפרט שכבר אושר; נדרשת הכרעה אם לשנותו.",
+        evidenceIds: [],
+        dependsOnItemIds: [change.itemId, change.newItemId],
+      })
+    }
+
+    for (const candidate of [
+      parsed.data.nextQuestion,
+      parsed.data.alternativeQuestion,
+    ]) {
+      if (!candidate) continue
+      const decisionId = candidate.decisionRef
+        ? decisionIdsByRef.get(candidate.decisionRef)
+        : undefined
+      if (decisionId) {
+        const draft = decisionDraftsById.get(decisionId)
+        if (draft) draft.question = candidate.question
+        focusIssueId = decisionId
+        question = { question: candidate.question, choices: candidate.choices }
+        break
+      }
+
+      const referenced = candidate.issueId
+        ? session.state.issues.find(({ id }) => id === candidate.issueId)
+        : undefined
+      const referencedOpen =
+        referenced?.status === "open" && !resolvedIssueIds.has(referenced.id)
+      if (referencedOpen) {
+        focusIssueId = referenced.id
+        question = { question: candidate.question, choices: candidate.choices }
+        break
+      }
+
+      const matchingDraft = (() => {
+        const normalizedQuestion = normalizeShortAnswer(candidate.question)
+        const normalizedLabel = candidate.topicLabel
+          ? normalizeShortAnswer(candidate.topicLabel)
+          : undefined
+        const byText = issues.find((issue) => {
+          const normalizedDesc = normalizeShortAnswer(issue.description)
+          return (
+            normalizedDesc === normalizedQuestion ||
+            (normalizedLabel !== undefined &&
+              normalizedDesc === normalizedLabel)
+          )
+        })
+        if (byText) return byText
+        if (candidate.topic && !genericDiscoveryTopics.has(candidate.topic)) {
+          const sameTopic = issues.filter(
+            (issue) => issue.topic === candidate.topic
+          )
+          if (sameTopic.length === 1) return sameTopic[0]
+        }
+        return undefined
+      })()
+      if (matchingDraft) {
+        matchingDraft.question = candidate.question
+        focusIssueId = matchingDraft.id
+        question = { question: candidate.question, choices: candidate.choices }
+        break
+      }
+
+      const topicMatchable =
+        Boolean(candidate.topic) &&
+        !genericDiscoveryTopics.has(candidate.topic!)
+      const repeated = session.state.issues.findLast(
+        (issue) =>
+          issue.status !== "invalidated" &&
+          ((topicMatchable && issue.topic === candidate.topic) ||
+            normalizeShortAnswer(issue.question ?? issue.description) ===
+              normalizeShortAnswer(candidate.question))
+      )
+      const existing =
+        repeated ??
+        (referenced?.status !== "invalidated" ? referenced : undefined)
+      const existingOpen =
+        existing?.status === "open" && !resolvedIssueIds.has(existing.id)
+      if (
+        existing &&
+        !existingOpen &&
+        !canRevisit(existing, candidate.revisitQuote)
+      )
+        continue
+
+      question = { question: candidate.question, choices: candidate.choices }
+      if (existingOpen && existing) {
+        focusIssueId = existing.id
+      } else {
+        const issue = makeIssue(
+          "question",
+          0,
+          candidate.topicLabel ?? candidate.question
+        )
+        issues.push({
+          ...issue,
+          topic: existing?.topic ?? candidate.topic ?? "discovery_question",
+          question: candidate.question,
+        })
+        focusIssueId = issue.id
+      }
+      break
+    }
+  } else {
+    let selectedCandidate: z.infer<typeof discoveryQuestionSchema> | null = null
+    let selectedExisting: ProjectIssue | undefined
+    for (const candidate of [
+      parsed.data.nextQuestion,
+      parsed.data.alternativeQuestion,
+    ]) {
+      if (!candidate) continue
+      const topicMatchable =
+        Boolean(candidate.topic) &&
+        !genericDiscoveryTopics.has(candidate.topic!)
+      const repeated = session.state.issues.findLast(
+        (issue) =>
+          issue.status !== "invalidated" &&
+          ((topicMatchable && issue.topic === candidate.topic) ||
+            normalizeShortAnswer(issue.question ?? issue.description) ===
+              normalizeShortAnswer(candidate.question))
+      )
+      const referenced = session.state.issues.find(
+        ({ id }) => id === candidate.issueId
+      )
+      const existing =
+        referenced?.status === "open" && !resolvedIssueIds.has(referenced.id)
+          ? referenced
+          : (repeated ??
+            (referenced?.status !== "invalidated" ? referenced : undefined))
+      const existingOpen =
+        existing?.status === "open" && !resolvedIssueIds.has(existing.id)
+      if (
+        existing &&
+        !existingOpen &&
+        !canRevisit(existing, candidate.revisitQuote)
+      )
+        continue
+
+      selectedCandidate = candidate
+      selectedExisting = existing
+      question = { question: candidate.question, choices: candidate.choices }
+      break
+    }
+
+    const suppressedDescriptions = new Set(
+      [
+        selectedCandidate?.question,
+        selectedCandidate?.topicLabel,
+        selectedExisting?.description,
+      ]
+        .filter((entry): entry is string => Boolean(entry))
+        .map(normalizeShortAnswer)
+    )
+    const addDecision = (kind: string, index: number, description: string) => {
+      const normalized = normalizeShortAnswer(description)
+      if (
+        suppressedDescriptions.has(normalized) ||
+        [...session.state.issues, ...issues].some(
+          (issue) =>
+            (!("status" in issue) || issue.status !== "invalidated") &&
+            normalizeShortAnswer(issue.description) === normalized
+        )
+      )
+        return
+      issues.push(makeIssue(kind, index, description))
+    }
+    ;(parsed.data.ambiguities ?? []).forEach((text, index) =>
+      addDecision("ambiguity", index, text)
+    )
+    ;(parsed.data.unresolvedDecisions ?? []).forEach((text, index) =>
+      addDecision("decision", index, text)
+    )
+    for (const [index, change] of protectedChanges.entries()) {
+      issues.push({
+        id: discoveryChildId(operationId, "conflict", index),
+        topic: "discovery_change",
+        kind: "conflict",
+        description: "נמסר ערך חדש לפרט שכבר אושר; נדרשת הכרעה אם לשנותו.",
+        evidenceIds: [],
+        dependsOnItemIds: [change.itemId, change.newItemId],
+      })
+    }
+
+    if (selectedCandidate) {
+      if (
+        selectedExisting?.status === "open" &&
+        !resolvedIssueIds.has(selectedExisting.id)
+      ) {
+        focusIssueId = selectedExisting.id
+      } else {
+        const issue = makeIssue(
+          "question",
+          0,
+          selectedCandidate.topicLabel ?? selectedCandidate.question
+        )
+        issues.push({
+          ...issue,
+          topic:
+            selectedExisting?.topic ??
+            selectedCandidate.topic ??
+            "discovery_question",
+          question: selectedCandidate.question,
+        })
+        focusIssueId = issue.id
+      }
+    }
   }
 
   if (!focusIssueId) {
-    focusIssueId = issues.find(({ kind }) => kind === "conflict")?.id ?? null
+    const openCandidates = [
+      ...session.state.issues.filter(
+        ({ id, status }) => status === "open" && !resolvedIssueIds.has(id)
+      ),
+      ...issues,
+    ]
+    focusIssueId =
+      openCandidates.find(({ kind }) => kind === "conflict")?.id ??
+      openCandidates[0]?.id ??
+      null
   }
 
-  if (!items.length && !replacements.length && !issues.length) {
+  if (
+    !items.length &&
+    !replacements.length &&
+    !issues.length &&
+    !resolvedIssues.length
+  ) {
     return { operationId, accepted: true, focusIssueId, question }
   }
 
@@ -1200,6 +1509,7 @@ export function applyDiscoveryTurn(
       items,
       replacements,
       issues,
+      ...(resolvedIssues.length ? { resolvedIssues } : {}),
     },
     applyAssistantProjectOperation
   )
@@ -1336,6 +1646,314 @@ function legacyUpdate(
     itemIds.set(key, `legacy:${revision}:${key}`)
   }
   return { fields: [...fields.values()] }
+}
+
+/**
+ * Validates and projects a single end-of-interview transcript extraction into
+ * canonical project state: strict client-quote verification, superseded item
+ * invalidation with preserved evidence, unknown/deferred issue status mapping,
+ * and preservation of existing human-confirmed or human-corrected items.
+ */
+export function applyTranscriptExtraction(
+  session: ProjectSession,
+  extraction: TranscriptExtraction,
+  toolCallId: string
+): ChatProposalResult {
+  const operationId = operationIdForCall(toolCallId)
+  if (!operationId || !session.sources.length) {
+    return { operationId: operationId ?? "", accepted: false }
+  }
+
+  const normalize = (value: string) =>
+    value.toLowerCase().replace(/\s+/g, " ").trim()
+
+  const findQuote = (quote: string) => {
+    const trimmed = quote.trim()
+    if (!trimmed) return undefined
+    for (let i = session.sources.length - 1; i >= 0; i -= 1) {
+      const source = session.sources[i]
+      const start = source.text.indexOf(trimmed)
+      if (start !== -1) {
+        const { text: _text, ...address } = source
+        void _text
+        return {
+          ...address,
+          quote: trimmed,
+          start,
+          end: start + trimmed.length,
+        }
+      }
+    }
+    return undefined
+  }
+
+  const evidenceById = new Map(
+    session.state.evidence.map((entry) => [entry.id, entry.quote])
+  )
+  const existingActiveItems = session.state.items.filter(
+    ({ status }) => status !== "invalidated"
+  )
+  const matchesExistingItem = (
+    label: string,
+    value: string,
+    quote?: string
+  ) => {
+    const normLabel = normalize(label)
+    const normValue = normalize(value)
+    const normQuote = quote ? normalize(quote) : undefined
+    return existingActiveItems.some((item) => {
+      if (normalize(item.label) === normLabel) return true
+      if (normalize(item.value) === normValue) return true
+      if (
+        normQuote &&
+        item.status === "confirmed" &&
+        item.evidenceIds.some(
+          (id) => normalize(evidenceById.get(id) ?? "") === normQuote
+        )
+      ) {
+        return true
+      }
+      return false
+    })
+  }
+
+  const proposeEvidence: EvidenceInput[] = []
+  const proposeItems: z.infer<typeof itemDraft>[] = []
+  const proposeIssues: ProjectIssueDraft[] = []
+  const replaceEvidence: EvidenceInput[] = []
+  const replacements: { itemId: string; item: z.infer<typeof itemDraft> }[] = []
+  const statusTransitions: {
+    issueId: string
+    status: "unknown" | "deferred"
+  }[] = []
+  const seenItemKeys = new Set<string>()
+  const supersededActiveKeys = new Set<string>()
+  let skippedExisting = 0
+  let rejectedQuotes = 0
+
+  for (const [index, entry] of extraction.superseded.entries()) {
+    const oldSpan = findQuote(entry.oldQuote)
+    const newSpan = findQuote(entry.newQuote)
+    if (
+      !oldSpan ||
+      !newSpan ||
+      normalize(entry.oldValue) === normalize(entry.newValue)
+    ) {
+      rejectedQuotes += 1
+      continue
+    }
+    const label = normalize(entry.label)
+    const oldValue = normalize(entry.oldValue)
+    const newValue = normalize(entry.newValue)
+    const existingTarget = existingActiveItems.find(
+      (item) =>
+        normalize(item.label) === label &&
+        normalize(item.value) === oldValue &&
+        item.evidenceIds.some((id) => {
+          const quote = evidenceById.get(id)
+          return (
+            quote &&
+            (oldSpan.quote.includes(quote) || quote.includes(oldSpan.quote))
+          )
+        })
+    )
+    if (
+      existingActiveItems.some(
+        (item) =>
+          normalize(item.label) === label &&
+          (item !== existingTarget ||
+            item.status !== "proposed" ||
+            item.decisionOperationId)
+      ) ||
+      (!existingTarget &&
+        matchesExistingItem(entry.label, entry.oldValue, entry.oldQuote)) ||
+      supersededActiveKeys.has(label)
+    ) {
+      skippedExisting += 1
+      supersededActiveKeys.add(label)
+      supersededActiveKeys.add(newValue)
+      continue
+    }
+    const oldEvId = discoveryChildId(toolCallId, "sup-old-ev", index)
+    const newEvId = discoveryChildId(toolCallId, "sup-new-ev", index)
+    const oldItemId =
+      existingTarget?.id ?? discoveryChildId(toolCallId, "sup-old", index)
+    const newItemId = discoveryChildId(toolCallId, "sup-new", index)
+    if (!existingTarget) {
+      proposeEvidence.push({ id: oldEvId, ...oldSpan })
+      proposeItems.push({
+        id: oldItemId,
+        label: entry.label,
+        value: entry.oldValue,
+        basis: oldSpan.quote.includes(entry.oldValue)
+          ? "stated"
+          : "interpretation",
+        evidenceIds: [oldEvId],
+        dependsOnItemIds: [],
+      })
+    }
+    replaceEvidence.push({ id: newEvId, ...newSpan })
+    replacements.push({
+      itemId: oldItemId,
+      item: {
+        id: newItemId,
+        label: entry.label,
+        value: entry.newValue,
+        basis: newSpan.quote.includes(entry.newValue)
+          ? "stated"
+          : "interpretation",
+        evidenceIds: [newEvId],
+        dependsOnItemIds: [],
+      },
+    })
+    supersededActiveKeys.add(label)
+    supersededActiveKeys.add(newValue)
+  }
+
+  for (const [index, req] of extraction.requirements.entries()) {
+    const normLabel = normalize(req.label)
+    const normValue = normalize(req.value)
+    if (
+      supersededActiveKeys.has(normLabel) ||
+      supersededActiveKeys.has(normValue)
+    ) {
+      continue
+    }
+    const batchKey = `${normLabel}::${normValue}`
+    if (seenItemKeys.has(batchKey)) continue
+    const spanMatch = findQuote(req.quote)
+    if (!spanMatch) {
+      rejectedQuotes += 1
+      continue
+    }
+    if (matchesExistingItem(req.label, req.value, req.quote)) {
+      skippedExisting += 1
+      continue
+    }
+    seenItemKeys.add(batchKey)
+    const evId = discoveryChildId(toolCallId, "req-ev", index)
+    proposeEvidence.push({ id: evId, ...spanMatch })
+    const directlyStated =
+      req.kind === "paraphrased" ||
+      (req.kind === "stated" && req.value.trim() === spanMatch.quote)
+    proposeItems.push({
+      id: discoveryChildId(toolCallId, "req", index),
+      label: req.label,
+      value: req.value,
+      basis: directlyStated ? "stated" : "interpretation",
+      evidenceIds: [evId],
+      dependsOnItemIds: [],
+    })
+  }
+
+  const existingIssueTopics = new Set(
+    session.state.issues
+      .filter(({ status }) => status !== "invalidated")
+      .map(({ topic }) => normalize(topic))
+  )
+  const existingIssueLabels = new Set(
+    session.state.issues
+      .filter(({ status }) => status !== "invalidated")
+      .map(({ description }) => normalize(description))
+  )
+
+  for (const [index, decision] of extraction.unresolvedDecisions.entries()) {
+    const topic =
+      decision.topic.replace(/[^a-zA-Z0-9:_-]/g, "_").slice(0, 60) ||
+      `gap_${index}`
+    const normTopic = normalize(topic)
+    const normLabel = normalize(decision.label)
+    if (
+      existingIssueTopics.has(normTopic) ||
+      existingIssueLabels.has(normLabel)
+    ) {
+      skippedExisting += 1
+      continue
+    }
+    existingIssueTopics.add(normTopic)
+    existingIssueLabels.add(normLabel)
+    const issueId = discoveryChildId(toolCallId, "issue", index)
+    const evIds: string[] = []
+    if (decision.quote) {
+      const spanMatch = findQuote(decision.quote)
+      if (spanMatch) {
+        const evId = discoveryChildId(toolCallId, "issue-ev", index)
+        proposeEvidence.push({ id: evId, ...spanMatch })
+        evIds.push(evId)
+      }
+    }
+    proposeIssues.push({
+      id: issueId,
+      topic,
+      kind: decision.kind,
+      description: decision.label,
+      evidenceIds: evIds,
+      dependsOnItemIds: [],
+    })
+    if (decision.status === "unknown" || decision.status === "deferred") {
+      statusTransitions.push({ issueId, status: decision.status })
+    }
+  }
+
+  let applied = false
+  if (proposeItems.length > 0 || proposeIssues.length > 0) {
+    applied = applySessionOperation(
+      session,
+      {
+        version: 1,
+        projectId: session.state.projectId,
+        id: operationId,
+        baseRevision: session.state.revision,
+        type: "propose",
+        evidence: proposeEvidence.slice(0, 32),
+        items: proposeItems.slice(0, 32),
+        issues: proposeIssues.slice(0, 32),
+      },
+      applyAssistantProjectOperation
+    )
+    if (!applied) {
+      return { operationId, accepted: false }
+    }
+  }
+
+  if (replacements.length > 0) {
+    const replaced = applySessionOperation(
+      session,
+      {
+        version: 1,
+        projectId: session.state.projectId,
+        id: `${operationId}:replace`,
+        baseRevision: session.state.revision,
+        type: "discovery",
+        evidence: replaceEvidence.slice(0, 32),
+        items: [],
+        replacements: replacements.slice(0, 16),
+        issues: [],
+      },
+      applyAssistantProjectOperation
+    )
+    applied ||= replaced
+  }
+
+  for (const [index, transition] of statusTransitions.entries()) {
+    applySessionOperation(
+      session,
+      {
+        version: 1,
+        projectId: session.state.projectId,
+        id: `${operationId}:status:${index}`,
+        baseRevision: session.state.revision,
+        type: "set-issue-status",
+        issueId: transition.issueId,
+        status: transition.status,
+        evidence: [],
+      },
+      applyHumanProjectOperation
+    )
+  }
+
+  const accepted = applied || (skippedExisting > 0 && rejectedQuotes === 0)
+  return { operationId, accepted }
 }
 
 export function replayProjectSession(
@@ -1550,14 +2168,21 @@ export function replayProjectSession(
       } else {
         seenCanonical = true
         const output = chatProposalResultSchema.safeParse(part.output)
+        const extracted = transcriptExtractionSchema.safeParse(part.input)
         const discovery = discoveryTurnSchema.safeParse(part.input)
         const result =
           output.success &&
           output.data.accepted &&
           output.data.operationId === operationId
-            ? discovery.success
-              ? applyDiscoveryTurn(session, discovery.data, part.toolCallId)
-              : applyChatProposal(session, part.input, part.toolCallId)
+            ? extracted.success
+              ? applyTranscriptExtraction(
+                  session,
+                  extracted.data,
+                  part.toolCallId
+                )
+              : discovery.success
+                ? applyDiscoveryTurn(session, discovery.data, part.toolCallId)
+                : applyChatProposal(session, part.input, part.toolCallId)
             : { operationId, accepted: false }
         session.updates.set(part, result)
       }

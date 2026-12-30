@@ -53,6 +53,7 @@ export function Chat({ models }: { models: GatewayModel[] }) {
     id: number
     controller: AbortController
   } | null>(null)
+  const lastExtractedTranscript = useRef<string | null>(null)
   const {
     messages,
     sendMessage,
@@ -158,7 +159,33 @@ export function Chat({ models }: { models: GatewayModel[] }) {
     })
   }
 
+  const lastExtractionIndex = messages.findLastIndex(({ parts }) =>
+    parts.some(
+      (part) =>
+        part.type === "tool-update_project_state" &&
+        part.state === "output-available" &&
+        "kind" in part.input &&
+        part.input.kind === "transcript_extraction" &&
+        "accepted" in part.output &&
+        part.output.accepted
+    )
+  )
+  const recentAnswers = messages
+    .slice(lastExtractionIndex + 1)
+    .filter(({ role }) => role === "user")
+    .map(({ id, parts }) => ({
+      id,
+      text: parts
+        .flatMap((part) => (part.type === "text" ? [part.text] : []))
+        .join("")
+        .trim(),
+    }))
+    .filter(({ text }) => text)
+    .slice(-3)
+    .reverse()
+
   const summaryProps = {
+    recentAnswers,
     fields: fields.filter(({ key }) => !key.startsWith("issue:")),
     issues: session.state.issues.filter(
       ({ status }) => status !== "invalidated"
@@ -203,15 +230,18 @@ export function Chat({ models }: { models: GatewayModel[] }) {
       ? pendingInput.questions.map(({ question }) => question)
       : undefined
 
+  const transcriptKey = JSON.stringify(session.sources)
+
   const deterministicBrief = buildCanonicalProjectBrief({
     state: session.state,
     profile: detectDiscoveryProfile(description),
     description,
     pendingQuestions,
   })
+  const briefSourceKey = JSON.stringify([transcriptKey, deterministicBrief])
 
   async function generateBriefDraft(
-    targetKey: string,
+    fallbackMarkdown: string,
     trigger: "open_review" | "regenerate"
   ) {
     briefRequest.current?.controller.abort()
@@ -234,36 +264,89 @@ export function Chat({ models }: { models: GatewayModel[] }) {
         signal: controller.signal,
       })
 
-      let markdown = targetKey
+      let markdown = fallbackMarkdown
       let fallback = true
+      let extractionPart: Extract<
+        ChatUIMessage["parts"][number],
+        { type: "tool-update_project_state"; state: "output-available" }
+      > | null = null
       if (response.ok) {
         const data = (await response.json()) as {
           markdown?: unknown
           fallback?: unknown
+          extraction?: {
+            toolCallId?: unknown
+            input?: unknown
+            output?: unknown
+          } | null
         }
         if (typeof data.markdown === "string" && data.markdown.trim()) {
           markdown = data.markdown
           fallback = Boolean(data.fallback)
         }
+        if (
+          data.extraction &&
+          typeof data.extraction.toolCallId === "string" &&
+          data.extraction.input &&
+          data.extraction.output
+        ) {
+          extractionPart = {
+            type: "tool-update_project_state",
+            toolCallId: data.extraction.toolCallId,
+            state: "output-available",
+            input: data.extraction.input as Extract<
+              ChatUIMessage["parts"][number],
+              { type: "tool-update_project_state"; state: "output-available" }
+            >["input"],
+            output: data.extraction.output as Extract<
+              ChatUIMessage["parts"][number],
+              { type: "tool-update_project_state"; state: "output-available" }
+            >["output"],
+          }
+        }
       }
 
       // Discard stale generation results if a newer request started or was aborted.
-      if (
-        controller.signal.aborted ||
-        briefRequest.current?.id !== requestId
-      ) {
+      if (controller.signal.aborted || briefRequest.current?.id !== requestId) {
         return
       }
-      setBriefDraft({ key: targetKey, markdown, fallback })
+      if (extractionPart) {
+        lastExtractedTranscript.current = transcriptKey
+        setMessages((previous) => {
+          const last = previous.at(-1)
+          if (last?.role === "assistant") {
+            return [
+              ...previous.slice(0, -1),
+              { ...last, parts: [...last.parts, extractionPart] },
+            ]
+          }
+          return [
+            ...previous,
+            {
+              id: `extraction-${crypto.randomUUID()}`,
+              role: "assistant",
+              parts: [extractionPart],
+            },
+          ]
+        })
+      }
+      setBriefDraft({
+        key: extractionPart
+          ? JSON.stringify([transcriptKey, markdown])
+          : briefSourceKey,
+        markdown,
+        fallback,
+      })
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") return
-      if (
-        controller.signal.aborted ||
-        briefRequest.current?.id !== requestId
-      ) {
+      if (controller.signal.aborted || briefRequest.current?.id !== requestId) {
         return
       }
-      setBriefDraft({ key: targetKey, markdown: targetKey, fallback: true })
+      setBriefDraft({
+        key: briefSourceKey,
+        markdown: fallbackMarkdown,
+        fallback: true,
+      })
     } finally {
       if (briefRequest.current?.id === requestId) {
         setIsGeneratingBrief(false)
@@ -274,7 +357,7 @@ export function Chat({ models }: { models: GatewayModel[] }) {
   function openReview() {
     if (review === "unstarted") {
       setBriefDraft({
-        key: deterministicBrief,
+        key: briefSourceKey,
         markdown: deterministicBrief,
         fallback: false,
       })
@@ -467,11 +550,23 @@ export function Chat({ models }: { models: GatewayModel[] }) {
       {review !== "unstarted" && (
         <ProjectReview
           source={briefDraft?.markdown ?? deterministicBrief}
-          sourceKey={deterministicBrief}
-          draftKey={briefDraft?.key ?? deterministicBrief}
+          sourceKey={briefSourceKey}
+          draftKey={briefDraft?.key ?? briefSourceKey}
           isGenerating={isGeneratingBrief}
           fallbackUsed={briefDraft?.fallback ?? false}
           onRegenerate={() => {
+            if (
+              lastExtractedTranscript.current === transcriptKey &&
+              !briefDraft?.fallback &&
+              briefSourceKey !== briefDraft?.key
+            ) {
+              setBriefDraft({
+                key: briefSourceKey,
+                markdown: deterministicBrief,
+                fallback: false,
+              })
+              return
+            }
             void generateBriefDraft(deterministicBrief, "regenerate")
           }}
           isOpen={isReviewOpen}

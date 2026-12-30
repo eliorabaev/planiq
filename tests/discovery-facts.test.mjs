@@ -108,8 +108,8 @@ test("discovery facts keep exact statements and interpretations proposed", () =>
     state: session.state,
     profile: "renovation",
   })
-  assert.match(brief.proposals[0].text, /נמסר במפורש/u)
-  assert.match(brief.proposals[1].text, /פרשנות מהשיחה/u)
+  assert.ok(brief.sections.some(({ entries }) => entries.some(({ label, authority }) => label === "תקציב מרבי" && authority === "proposed")))
+  assert.deepEqual(brief.proposals.map(({ text }) => text), ["תנאי מגורים: הדיירים ימשיכו להתגורר בבית"])
 
   const replayed = replayProjectJournal(
     { projectId, sources: session.sources },
@@ -640,4 +640,485 @@ test("a stopped topic can return through fresh evidence or an explicit human reo
     "coverage-reopened"
   )
   assert.equal(reopened.focusIssueId, changed.focusIssueId)
+})
+
+test("explicit open issueId takes precedence over shared generic topics and prevents lockout", () => {
+  const session = newSession()
+  const seed = applyDiscoveryTurn(
+    session,
+    {
+      facts: [],
+      changes: [],
+      ambiguities: [],
+      unresolvedDecisions: [
+        "האם צריך חיבור ליומן חיצוני?",
+        "מי מאשר שינוי בתורים?",
+        "מה מדיניות ביטול תורים?",
+      ],
+      nextQuestion: {
+        topic: "appointment_scheduling",
+        topicLabel: "כללי קביעת תורים",
+        question: "איך קובעים תורים?",
+        choices: [],
+      },
+    },
+    "discovery-turn:generic-seed"
+  )
+  assert.equal(seed.accepted, true)
+  const decisions = session.state.issues.filter(
+    ({ topic }) => topic === "discovery_decision"
+  )
+  assert.equal(decisions.length, 3)
+
+  // Targeting the first open decision with its shared topic must bind to it, not the last decision.
+  const pickFirst = applyDiscoveryTurn(
+    session,
+    {
+      facts: [],
+      changes: [],
+      ambiguities: [],
+      unresolvedDecisions: [],
+      nextQuestion: {
+        issueId: decisions[0].id,
+        topic: "discovery_decision",
+        question: decisions[0].description,
+        choices: [],
+      },
+    },
+    "discovery-turn:pick-first"
+  )
+  assert.equal(pickFirst.accepted, true)
+  assert.equal(pickFirst.focusIssueId, decisions[0].id)
+
+  // Closing the last decision must not lock out remaining open decisions sharing the generic topic.
+  session.state = accepted(
+    applyHumanProjectOperation(
+      session.state,
+      {
+        version: 1,
+        projectId,
+        id: "decision:close-last",
+        baseRevision: session.state.revision,
+        type: "answer-issue",
+        issueId: decisions[2].id,
+        value: "עד 24 שעות מראש",
+        evidence: [],
+        evidenceIds: [],
+      },
+      { projectId, sources: session.sources }
+    )
+  )
+
+  const pickSecond = applyDiscoveryTurn(
+    session,
+    {
+      facts: [],
+      changes: [],
+      ambiguities: [],
+      unresolvedDecisions: [],
+      nextQuestion: {
+        issueId: decisions[1].id,
+        topic: "discovery_decision",
+        question: decisions[1].description,
+        choices: [],
+      },
+    },
+    "discovery-turn:pick-second"
+  )
+  assert.equal(pickSecond.accepted, true)
+  assert.equal(pickSecond.focusIssueId, decisions[1].id)
+
+  const replayed = replayProjectJournal(
+    { projectId, sources: session.sources },
+    session.state.journal
+  )
+  assert.equal(replayed.ok, true)
+  assert.deepEqual(replayed.state, session.state)
+})
+
+test("same-turn ambiguity or decision matching the selected question is not duplicated", () => {
+  const session = newSession()
+  const callId = "discovery-turn:same-turn-dedup"
+  const input = {
+    facts: [],
+    changes: [],
+    ambiguities: ["איך קובעים תורים?", "האם יש הגבלת גיל?"],
+    unresolvedDecisions: ["כללי קביעת תורים"],
+    nextQuestion: {
+      topic: "booking_flow",
+      topicLabel: "כללי קביעת תורים",
+      question: "איך קובעים תורים?",
+      choices: [],
+    },
+  }
+  const result = applyDiscoveryTurn(session, input, callId)
+  assert.equal(result.accepted, true)
+  assert.ok(result.focusIssueId)
+  assert.equal(session.state.issues.length, 2)
+  assert.deepEqual(
+    session.state.issues.map(({ topic, description }) => [topic, description]),
+    [
+      ["discovery_ambiguity", "האם יש הגבלת גיל?"],
+      ["booking_flow", "כללי קביעת תורים"],
+    ]
+  )
+
+  // Replay with an answer to the asked question closes only that issue and leaves the other open.
+  const replayed = replayProjectSession([
+    ...messages,
+    {
+      id: "assistant-dedup",
+      role: "assistant",
+      parts: [
+        {
+          type: "tool-update_project_state",
+          toolCallId: callId,
+          state: "output-available",
+          input,
+          output: { operationId: `tool:${callId}`, accepted: true },
+        },
+        {
+          type: "tool-ask_user",
+          toolCallId: "ask-dedup",
+          state: "output-available",
+          input: {
+            issueId: result.focusIssueId,
+            questions: [{ question: "איך קובעים תורים?", choices: [] }],
+          },
+          output: [{ question: "איך קובעים תורים?", answer: "דרך האתר" }],
+        },
+      ],
+    },
+  ])
+  assert.equal(replayed.validTranscript, true)
+  assert.deepEqual(
+    replayed.state.issues
+      .filter(({ status }) => status === "open")
+      .map(({ description }) => description),
+    ["האם יש הגבלת גיל?"]
+  )
+})
+
+test("open-issue fallback prevents premature wrap-up and ignores unknown, deferred, answered, and not_applicable issues", () => {
+  const session = newSession()
+  const context = { projectId, sources: session.sources }
+  const seed = applyDiscoveryTurn(
+    session,
+    {
+      facts: [],
+      changes: [],
+      ambiguities: ["האם נדרש יומן נפרד לכל מטפל?"],
+      unresolvedDecisions: ["מה מדיניות ביטול תורים?"],
+      nextQuestion: null,
+    },
+    "discovery-turn:fallback-seed"
+  )
+  assert.equal(seed.accepted, true)
+  assert.equal(seed.focusIssueId, session.state.issues[0].id)
+
+  // Resolve the first issue as unknown and second as deferred; wrap-up is now allowed.
+  for (const [index, status] of [
+    [0, "unknown"],
+    [1, "deferred"],
+  ]) {
+    session.state = accepted(
+      applyHumanProjectOperation(
+        session.state,
+        {
+          version: 1,
+          projectId,
+          id: `decision:resolve-${index}`,
+          baseRevision: session.state.revision,
+          type: "set-issue-status",
+          issueId: session.state.issues[index].id,
+          status,
+        },
+        context
+      )
+    )
+  }
+
+  const wrapUpTurn = applyDiscoveryTurn(
+    session,
+    {
+      facts: [],
+      changes: [],
+      ambiguities: [],
+      unresolvedDecisions: [],
+      nextQuestion: null,
+    },
+    "discovery-turn:fallback-wrapup"
+  )
+  assert.equal(wrapUpTurn.accepted, true)
+  assert.equal(wrapUpTurn.focusIssueId, null)
+})
+
+test("unified decisions support same-turn decisionRef and multiple independent decisions sharing a topic", () => {
+  const session = newSession()
+  const context = { projectId, sources: session.sources }
+  const first = applyDiscoveryTurn(
+    session,
+    {
+      facts: [],
+      changes: [],
+      decisions: [
+        {
+          ref: "d1",
+          topic: "notifications",
+          label: "ערוץ שליחת התזכורות",
+          kind: "gap",
+        },
+        {
+          ref: "d2",
+          topic: "notifications",
+          label: "זמן שליחת התזכורת לפני התור",
+          kind: "gap",
+        },
+      ],
+      resolvedIssues: [],
+      nextQuestion: {
+        decisionRef: "d1",
+        topic: "notifications",
+        question: "באיזה ערוץ יישלחו תזכורות למטופלים?",
+        choices: [],
+      },
+    },
+    "discovery-turn:shared-topic-1"
+  )
+  assert.equal(first.accepted, true)
+  assert.equal(session.state.issues.length, 2)
+  assert.equal(first.focusIssueId, session.state.issues[0].id)
+  assert.equal(
+    session.state.issues[0].question,
+    "באיזה ערוץ יישלחו תזכורות למטופלים?"
+  )
+
+  // Answer d1; d2 shares topic "notifications" and must remain open and askable by issueId.
+  const [d1, d2] = session.state.issues
+  session.state = accepted(
+    applyHumanProjectOperation(
+      session.state,
+      {
+        version: 1,
+        projectId,
+        id: "decision:answer-d1",
+        baseRevision: session.state.revision,
+        type: "answer-issue",
+        issueId: d1.id,
+        value: "וואטסאפ בלבד",
+        evidence: [],
+        evidenceIds: [],
+      },
+      context
+    )
+  )
+
+  const second = applyDiscoveryTurn(
+    session,
+    {
+      facts: [],
+      changes: [],
+      decisions: [],
+      resolvedIssues: [],
+      nextQuestion: {
+        issueId: d2.id,
+        topic: "notifications",
+        question: "כמה זמן לפני התור תישלח התזכורת?",
+        choices: [],
+      },
+    },
+    "discovery-turn:shared-topic-2"
+  )
+  assert.equal(second.accepted, true)
+  assert.equal(second.focusIssueId, d2.id)
+  assert.equal(session.state.issues.length, 2)
+})
+
+test("multi-issue resolution closes only evidence-backed open issues and leaves partial, unsupported, or non-open issues intact", () => {
+  const session = newSession()
+  const context = { projectId, sources: session.sources }
+  const seed = applyDiscoveryTurn(
+    session,
+    {
+      facts: [],
+      changes: [],
+      decisions: [
+        {
+          ref: "d1",
+          topic: "budget",
+          label: "מסגרת התקציב",
+          kind: "gap",
+        },
+        {
+          ref: "d2",
+          topic: "occupancy",
+          label: "מגורים בזמן השיפוץ",
+          kind: "gap",
+        },
+        {
+          ref: "d3",
+          topic: "schedule",
+          label: "מועד המסירה",
+          kind: "gap",
+        },
+        {
+          ref: "d4",
+          topic: "permits",
+          label: "אישורי בנייה",
+          kind: "gap",
+        },
+      ],
+      resolvedIssues: [],
+      nextQuestion: {
+        decisionRef: "d1",
+        topic: "budget",
+        question: "מה התקציב המרבי?",
+        choices: [],
+      },
+    },
+    "discovery-turn:multi-seed"
+  )
+  assert.equal(seed.accepted, true)
+  const [, occupancy, schedule, permits] = session.state.issues
+
+  // Mark permits as deferred by human decision so model cannot overwrite it.
+  session.state = accepted(
+    applyHumanProjectOperation(
+      session.state,
+      {
+        version: 1,
+        projectId,
+        id: "decision:defer-permits",
+        baseRevision: session.state.revision,
+        type: "set-issue-status",
+        issueId: permits.id,
+        status: "deferred",
+      },
+      context
+    )
+  )
+
+  const resolveTurn = applyDiscoveryTurn(
+    session,
+    {
+      facts: [
+        {
+          label: "מגורים",
+          value: "נישאר בדירה בזמן השיפוץ",
+          quote: "נישאר בדירה בזמן השיפוץ",
+          kind: "stated",
+        },
+      ],
+      changes: [],
+      decisions: [],
+      resolvedIssues: [
+        { issueId: occupancy.id, quote: "נישאר בדירה בזמן השיפוץ" },
+        { issueId: schedule.id, quote: "ציטוט שלא קיים בתשובה" },
+        { issueId: permits.id, quote: "נישאר בדירה בזמן השיפוץ" },
+      ],
+      nextQuestion: null,
+    },
+    "discovery-turn:multi-resolve"
+  )
+  assert.equal(resolveTurn.accepted, true)
+  assert.equal(
+    session.state.issues.find(({ id }) => id === occupancy.id).status,
+    "answered"
+  )
+  assert.equal(
+    session.state.issues.find(({ id }) => id === occupancy.id)
+      .decisionOperationId,
+    undefined
+  )
+  assert.equal(
+    session.state.issues.find(({ id }) => id === schedule.id).status,
+    "open"
+  )
+  assert.equal(
+    session.state.issues.find(({ id }) => id === permits.id).status,
+    "deferred"
+  )
+  assert.equal(
+    session.state.items.every(({ status }) => status === "proposed"),
+    true
+  )
+  // Fallback selects an open issue (not the resolved occupancy or deferred permits).
+  assert.ok(
+    resolveTurn.focusIssueId !== occupancy.id &&
+      resolveTurn.focusIssueId !== permits.id
+  )
+
+  // Unknown/undecided answer cannot resolve an open issue even if quoted verbatim.
+  session.sources.push({
+    type: "user-text",
+    messageId: "undecided-reply",
+    partIndex: 0,
+    text: "עוד לא החלטתי",
+  })
+  const undecided = applyDiscoveryTurn(
+    session,
+    {
+      facts: [],
+      changes: [],
+      decisions: [],
+      resolvedIssues: [{ issueId: schedule.id, quote: "עוד לא החלטתי" }],
+      nextQuestion: null,
+    },
+    "discovery-turn:multi-undecided"
+  )
+  assert.equal(undecided.accepted, true)
+  assert.equal(
+    session.state.issues.find(({ id }) => id === schedule.id).status,
+    "open"
+  )
+
+  const replayed = replayProjectJournal(
+    { projectId, sources: session.sources },
+    session.state.journal
+  )
+  assert.equal(replayed.ok, true)
+  assert.deepEqual(replayed.state, session.state)
+})
+
+test("historical transcript with legacy ambiguities and unresolvedDecisions replays cleanly", () => {
+  const opening = "אנחנו מרפאה קטנה וצריכים מערכת לקביעת תורים."
+  const callId = "discovery-turn:historical-s1"
+  const legacyTurn = {
+    facts: [
+      {
+        label: "סוג עסק",
+        value: "מרפאה קטנה",
+        quote: opening,
+        kind: "stated",
+      },
+    ],
+    changes: [],
+    ambiguities: [],
+    unresolvedDecisions: ["יש להגדיר מה כלול בתוצאה הראשונה של הפרויקט"],
+    nextQuestion: {
+      topic: "scope",
+      topicLabel: "היקף הפרויקט",
+      question: "מה כלול בתוצאה הראשונה של הפרויקט?",
+      choices: [],
+    },
+  }
+  const probe = replayProjectSession([
+    { id: "s1-intake", role: "user", parts: [{ type: "text", text: opening }] },
+    {
+      id: "assistant-hist",
+      role: "assistant",
+      parts: [
+        {
+          type: "tool-update_project_state",
+          toolCallId: callId,
+          state: "output-available",
+          input: legacyTurn,
+          output: { operationId: `tool:${callId}`, accepted: true },
+        },
+      ],
+    },
+  ])
+  assert.equal(probe.validTranscript, true)
+  assert.equal(probe.state.items.length, 1)
+  assert.equal(probe.state.issues.length, 2)
 })

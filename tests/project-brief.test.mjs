@@ -360,8 +360,10 @@ test("canonical briefs retain every pending issue deterministically without leak
   assert.match(md, /## קריטריוני קבלה[\s\S]*AC-01.*תרחיש קבלה/)
   assert.match(
     md,
-    /## הצעות והנחות הממתינות לאישור[\s\S]*PROP-01 \(הנחה ללא תימוכין ישירים — ממתינה לאישור\):\*\* תקציב: בבדיקה[\s\S]*PROP-02 \(ממתין לאישור\):\*\* היקף: טופס/
+    /## פרטים לבדיקה\n\n- תקציב: בבדיקה \(הנחה\)\n- היקף: טופס/
   )
+  assert.doesNotMatch(md, /PROP-\d+|ממתין לאישור/u)
+  assert.deepEqual(artifact.traceability.filter(({ status }) => status === "proposed").map(({ humanId }) => humanId), ["PROP-01", "PROP-02"])
   assert.match(
     md,
     /## החלטות פתוחות ונושאים לבירור[\s\S]*\| DEC-01 \| טרם ידוע \|[\s\S]*\| DEC-02 \| סתירה הדורשת הכרעה \|[\s\S]*\| DEC-03 \| נדחה להמשך \|/
@@ -390,7 +392,7 @@ test("barbershop regression fixture produces a clean Hebrew spec without interna
   assert.match(md, /## אינטגרציות ומערכות חיצוניות[\s\S]*ליומן גוגל שלי/)
   assert.match(md, /## אילוצים ומגבלות[\s\S]*5000 שקלים[\s\S]*סוף ינואר 2027/)
   assert.match(md, /## קריטריוני קבלה[\s\S]*טרם הוגדרו קריטריוני קבלה פונקציונליים/)
-  assert.match(md, /## הצעות והנחות הממתינות לאישור[\s\S]*PROP-01[\s\S]*PROP-02/)
+  assert.match(md, /## פרטים לבדיקה\n\n- סוג העסק והשירות:[^\n]+\n- מטרת הליבה:/)
   assert.match(md, /## נושאים שסומנו כלא רלוונטיים[\s\S]*זמינות של הספר/)
   assert.match(md, /הערת שלמות/)
   assert.doesNotMatch(
@@ -507,7 +509,7 @@ test("AI synthesis enforces authority, blocks fabricated numbers and metadata le
   assert.match(valid.artifact.markdown, /^# אפיון אפליקציה לקביעת תורים למספרה\n/)
   assert.match(valid.artifact.markdown, /Google Calendar/)
   assert.match(valid.artifact.markdown, /5,000 שקלים/)
-  assert.match(valid.artifact.markdown, /PROP-01[\s\S]*PROP-02/)
+  assert.match(valid.artifact.markdown, /## פרטים לבדיקה\n\n- הצעה למטרת הליבה:[^\n]+\n- סוג העסק והשירות:/)
   assert.match(valid.artifact.markdown, /נושאים שסומנו כלא רלוונטיים[\s\S]*זמינות של הספר/)
   assert.doesNotMatch(valid.artifact.markdown, /D0|I1|Q1|discovery:|answer:|ev0/)
 
@@ -765,7 +767,7 @@ test("non-software event project adapts sections and respects deferred, unknown,
 
   assert.match(md, /## היקף האירוע[\s\S]*180 איש/)
   assert.match(md, /## אילוצים ומגבלות[\s\S]*יוני 2027/)
-  assert.match(md, /## הצעות והנחות הממתינות לאישור[\s\S]*כיבוד לאירוע/)
+  assert.match(md, /## פרטים לבדיקה\n\n- כיבוד לאירוע/)
   assert.match(md, /## החלטות פתוחות ונושאים לבירור[\s\S]*טרם ידוע[\s\S]*נדחה להמשך/)
   assert.match(md, /## נושאים שסומנו כלא רלוונטיים[\s\S]*שידור חי מקוון/)
   assert.doesNotMatch(md, /היקף המערכת|אינטגרציות|discovery:|ev-event/)
@@ -821,30 +823,16 @@ test("POST /api/brief enforces Gemini model guard, runs one bounded call, and fa
             parts: [
               {
                 text: JSON.stringify({
-                  title: "אפיון שיפוץ מטבח בדירה קיימת",
-                  completenessNote: "האפיון חלקי וטרם כולל קריטריוני קבלה.",
-                  backgroundParagraphs: [
-                    { text: "הפרויקט עוסק בשיפוץ מטבח בדירה קיימת.", sourceKeys: ["D0"] },
-                  ],
-                  sections: [
+                  requirements: [
                     {
-                      kind: "domain",
-                      title: "תנאי עבודה בדירה",
-                      layout: "list",
-                      items: [
-                        {
-                          label: "מגורים בזמן השיפוץ",
-                          text: "הדיירים ימשיכו להתגורר בדירה במהלך השיפוץ.",
-                          sourceKeys: ["I1"],
-                        },
-                      ],
+                      label: "מגורים בזמן השיפוץ",
+                      value: "נישאר בדירה בזמן השיפוץ",
+                      quote: "נישאר בדירה בזמן השיפוץ",
+                      kind: "stated",
                     },
                   ],
-                  acceptanceStatus: "not_defined",
-                  acceptanceEmptyNotice: "טרם הוגדרו קריטריוני קבלה.",
-                  unconfirmedProposals: [],
+                  superseded: [],
                   unresolvedDecisions: [],
-                  notApplicableDecisions: [],
                 }),
               },
             ],
@@ -855,10 +843,12 @@ test("POST /api/brief enforces Gemini model guard, runs one bounded call, and fa
     })
   )
   const okBody = await (await post(req(GEMINI_MODEL.id))).json()
-  assert.equal(okBody.mode, "ai")
+  assert.equal(okBody.mode, "deterministic")
   assert.equal(okBody.fallback, false)
-  assert.match(okBody.markdown, /הדיירים ימשיכו להתגורר בדירה במהלך השיפוץ/)
+  assert.ok(okBody.extraction?.output?.accepted)
+  assert.match(okBody.markdown, /נישאר בדירה בזמן השיפוץ/)
   assert.doesNotMatch(okBody.markdown, /D0|I1|legacy:|## מקורות/)
+  assert.equal(fetchStub.mock.callCount(), 2)
 })
 
 test("brief rejection logs distinguish citation failures without logging client or model text", async (t) => {
