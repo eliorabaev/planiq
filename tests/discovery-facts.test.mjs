@@ -108,8 +108,8 @@ test("discovery facts keep exact statements and interpretations proposed", () =>
     state: session.state,
     profile: "renovation",
   })
-  assert.match(brief.proposals[0].text, /נמסר במפורש/u)
-  assert.match(brief.proposals[1].text, /פרשנות מהשיחה/u)
+  assert.ok(brief.sections.some(({ entries }) => entries.some(({ label, authority }) => label === "תקציב מרבי" && authority === "proposed")))
+  assert.deepEqual(brief.proposals.map(({ text }) => text), ["תנאי מגורים: הדיירים ימשיכו להתגורר בבית"])
 
   const replayed = replayProjectJournal(
     { projectId, sources: session.sources },

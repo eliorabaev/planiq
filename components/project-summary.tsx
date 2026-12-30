@@ -8,6 +8,7 @@ import type { ProjectIssue, readProjectState } from "@/lib/project-state"
 type SummaryFields = ReturnType<typeof readProjectState>["fields"]
 type SummaryProps = {
   fields: SummaryFields
+  recentAnswers: readonly { id: string; text: string }[]
   issues: readonly ProjectIssue[]
   outstandingCount: number
   onReopen: (id: string) => void
@@ -31,23 +32,10 @@ function issueCountLabel(count: number) {
 
 const statusLabels = {
   confirmed: "אושר",
-  proposed: "הצעה לבדיקה",
+  proposed: "דורש בירור",
   open: "טרם הוגדר",
   not_applicable: "לא רלוונטי",
 } satisfies Record<SummaryFields[number]["status"], string>
-
-function fieldStatusLabel(
-  status: SummaryFields[number]["status"],
-  basis?: SummaryFields[number]["basis"]
-) {
-  if (status === "proposed" && basis === "stated") {
-    return "נמסר במפורש · ממתין לאישור"
-  }
-  if (status === "proposed" && basis === "interpretation") {
-    return "פרשנות מהשיחה · ממתינה לאישור"
-  }
-  return statusLabels[status]
-}
 
 export function ProjectSummary({
   variant,
@@ -101,6 +89,7 @@ export function ProjectSummary({
 
 function SummaryBody({
   fields,
+  recentAnswers,
   issues,
   outstandingCount,
   onReopen,
@@ -109,16 +98,32 @@ function SummaryBody({
   onDecision,
 }: SummaryProps) {
   const [editing, setEditing] = useState<{ key: string; value: string }>()
-  if (fields.length === 0 && issues.length === 0) {
+  if (!fields.length && !issues.length && !recentAnswers.length) {
     return (
       <p className="text-sm text-muted-foreground">
-        פרטי הפרויקט יופיעו כאן במהלך השיחה.
+        התשובות שלכם יופיעו כאן במהלך השיחה.
       </p>
     )
   }
 
   return (
     <>
+      {recentAnswers.length > 0 && (
+        <section className="mb-3">
+          <h3 className="mb-2 text-sm font-semibold">תשובות אחרונות מהשיחה</h3>
+          <ul className="divide-y divide-divider">
+            {recentAnswers.map(({ id, text }) => (
+              <li
+                key={id}
+                dir="auto"
+                className="py-2 text-sm wrap-anywhere whitespace-pre-wrap"
+              >
+                {text}
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
       {issues.length > 0 && (
         <section className="mb-3">
           <h3 className="mb-2 text-sm font-semibold text-brand-red-dark">
@@ -150,84 +155,90 @@ function SummaryBody({
           </ul>
         </section>
       )}
-      <dl className="divide-y divide-divider border-y border-divider">
-        {fields.map(({ key, label, status, value, basis }) => (
-          <div key={key} className="py-3">
-            <dt className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
-              <bdi className="min-w-0 font-semibold wrap-anywhere">{label}</bdi>
-              <span className="text-xs font-medium text-muted-foreground">
-                {fieldStatusLabel(status, basis)}
-              </span>
-            </dt>
-            <dd className="mt-1 text-sm wrap-anywhere whitespace-pre-wrap">
-              <bdi>{value}</bdi>
-              {decisionItemIds.has(key) &&
-                (editing?.key === key ? (
-                  <form
-                    className="mt-2 space-y-2"
-                    onSubmit={(event) => {
-                      event.preventDefault()
-                      if (!editing.value.trim() || disabled) return
-                      onDecision(key, editing.value.trim())
-                      setEditing(undefined)
-                    }}
-                  >
-                    <label className="block">
-                      תיקון הפרט
-                      <input
-                        dir="auto"
-                        className="mt-1 min-h-11 w-full rounded-md border border-divider bg-background px-2"
-                        value={editing.value}
-                        required
-                        maxLength={600}
-                        disabled={disabled}
-                        onChange={(event) =>
-                          setEditing({ key, value: event.target.value })
-                        }
-                      />
-                    </label>
-                    <Button
-                      type="submit"
-                      disabled={disabled || !editing.value.trim()}
+      {fields.length > 0 && (
+        <dl className="divide-y divide-divider border-y border-divider">
+          {fields.map(({ key, label, status, value, basis }) => (
+            <div key={key} className="py-3">
+              <dt className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+                <bdi className="min-w-0 font-semibold wrap-anywhere">
+                  {label}
+                </bdi>
+                {(status !== "proposed" || basis !== "stated") && (
+                  <span className="text-xs font-medium text-muted-foreground">
+                    {statusLabels[status]}
+                  </span>
+                )}
+              </dt>
+              <dd className="mt-1 text-sm wrap-anywhere whitespace-pre-wrap">
+                <bdi>{value}</bdi>
+                {decisionItemIds.has(key) &&
+                  (editing?.key === key ? (
+                    <form
+                      className="mt-2 space-y-2"
+                      onSubmit={(event) => {
+                        event.preventDefault()
+                        if (!editing.value.trim() || disabled) return
+                        onDecision(key, editing.value.trim())
+                        setEditing(undefined)
+                      }}
                     >
-                      שמירת תיקון
-                    </Button>
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      onClick={() => setEditing(undefined)}
-                    >
-                      ביטול
-                    </Button>
-                  </form>
-                ) : (
-                  <div className="mt-1 flex flex-wrap gap-1">
-                    {status === "proposed" && (
+                      <label className="block">
+                        תיקון הפרט
+                        <input
+                          dir="auto"
+                          className="mt-1 min-h-11 w-full rounded-md border border-divider bg-background px-2"
+                          value={editing.value}
+                          required
+                          maxLength={600}
+                          disabled={disabled}
+                          onChange={(event) =>
+                            setEditing({ key, value: event.target.value })
+                          }
+                        />
+                      </label>
+                      <Button
+                        type="submit"
+                        disabled={disabled || !editing.value.trim()}
+                      >
+                        שמירת תיקון
+                      </Button>
                       <Button
                         type="button"
                         variant="ghost"
-                        aria-label={`אישור: ${label}`}
-                        disabled={disabled}
-                        onClick={() => onDecision(key)}
+                        onClick={() => setEditing(undefined)}
                       >
-                        אישור
+                        ביטול
                       </Button>
-                    )}
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      aria-label={`תיקון: ${label}`}
-                      disabled={disabled}
-                      onClick={() => setEditing({ key, value })}
-                    >
-                      תיקון
-                    </Button>
-                  </div>
-                ))}
-            </dd>
-          </div>
-        ))}
-      </dl>
+                    </form>
+                  ) : (
+                    <div className="mt-1 flex flex-wrap gap-1">
+                      {status === "proposed" && basis !== "stated" && (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          aria-label={`אישור: ${label}`}
+                          disabled={disabled}
+                          onClick={() => onDecision(key)}
+                        >
+                          אישור
+                        </Button>
+                      )}
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        aria-label={`תיקון: ${label}`}
+                        disabled={disabled}
+                        onClick={() => setEditing({ key, value })}
+                      >
+                        תיקון
+                      </Button>
+                    </div>
+                  ))}
+              </dd>
+            </div>
+          ))}
+        </dl>
+      )}
     </>
   )
 }
